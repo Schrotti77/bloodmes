@@ -110,11 +110,14 @@ def test_manifest_matches_declarations():
     skills = [ext for ext in blood.plugin.extensions if type(ext).__name__ == "Skill"]
     assert len(skills) == 1 and skills[0].name == "blood", f"skills: {skills}"
     assert (_PKG_DIR / skills[0].path).is_file()
+    commands = [ext for ext in blood.plugin.extensions if type(ext).__name__ == "SlashCommand"]
+    assert len(commands) == 1 and commands[0].name == "blood", f"commands: {commands}"
+    assert commands[0].argument_mode == "text"
 
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.6.0" in text
+    assert "version: 0.7.0" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -592,6 +595,47 @@ def test_extended_argv_shapes():
         cache_argv = calls[15]
         assert cache_argv == ["cache", "prune", "--max-gb", "2", "--dry-run", "--json"], cache_argv
     finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_slash_command():
+    """`/blood` works through the SDK's run_command: help, status, test, new, passthrough."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    base = Path(tempfile.mkdtemp(prefix="blood_plugin_slash_"))
+    proj = base / "hello"
+    prev = os.getcwd()
+    try:
+        with _host() as host:
+            help_text = host.run_command("blood", "")
+            assert isinstance(help_text, str) and help_text.startswith("BLOODMES"), help_text[:80]
+            for needle in ("/blood test", "/blood check", "/blood build", "/blood help"):
+                assert needle in help_text, needle
+            assert host.run_command("blood", "help") == help_text
+            st = host.run_command("blood", "status")
+            assert "version:" in st and "blood 0.0.25" in st, st
+            assert "clang:" in st and "windows_sdk:" in st, st
+
+            assert host.call_tool("blood_new", {"path": str(proj)})["ok"] is True
+            os.chdir(proj)
+            out = host.run_command("blood", "test")
+            assert out.startswith("blood test ok:"), out[:200]
+            assert "passed=" in out and "failed=0" in out, out[:200]
+            out = host.run_command("blood", "test -k greets")
+            assert "blood test ok:" in out and "picked=1" in out, out[:200]
+            out = host.run_command("blood", "check")
+            assert "exit 0" in out, out[:200]
+            out = host.run_command("blood", "guide overview")
+            assert "exit 0" in out and "blood" in out.lower(), out[:200]
+            out = host.run_command("blood", "nonsense-verb")
+            assert "-> exit" in out and "exit 0" not in out, out[:200]
+
+            other = base / "second"
+            out = host.run_command("blood", f'new "{other}"')
+            assert (other / "package.blood").is_file(), out[:200]
+    finally:
+        os.chdir(prev)
         shutil.rmtree(base, ignore_errors=True)
 
 

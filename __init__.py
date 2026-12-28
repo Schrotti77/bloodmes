@@ -23,7 +23,10 @@ process inherited an older PATH. The plugin's own code makes no network calls; `
 `blood_pkg` (add / update / lock / fetch) and `blood_toolchain install|default` ask the blood binary
 to reach the network, which is what those tools exist for. Pass offline=true to forbid it.
 
-Ships the official Blood skill (skills/blood/SKILL.md + references) as `bloodmes:blood`.
+Ships the official Blood skill (skills/blood/SKILL.md + references) as `bloodmes:blood`, and a
+`/blood` slash command so the compiler also works when tools are hidden:
+`/blood` (status), `/blood test -k x`, `/blood check`, `/blood build ...`, `/blood <any blood args>`.
+
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,7 +43,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import Field
 
-from hermes_sdk import Plugin, ToolCall, ToolParams
+from hermes_sdk import CommandContext, Plugin, ToolCall, ToolParams
 
 PLUGIN_NAME = "bloodmes"
 TOOLSET = "blood"
@@ -1584,4 +1588,97 @@ def blood_toolchain(ctx: ToolCall, inputs: BloodToolchainInputs) -> dict[str, An
     return payload
 
 
-__all__ = ["plugin", "PLUGIN_NAME", "TOOLSET"]
+def _status_text(blood: str) -> str:
+    """One-screen toolchain report shared by /blood (no args) and the blood_status tool."""
+    raw = run_blood(blood, ["--version"], None, 60)
+    version = (raw.get("stdout") or raw.get("stderr") or "").strip() or "unknown"
+    return "\n".join([
+        f"blood: {blood}",
+        f"version: {version}",
+        f"clang: {_which_tool('clang') or 'not found'}",
+        f"lld-link: {_which_tool('lld-link') or 'not found'}",
+        f"windows_sdk: {_windows_sdk_version() or 'not found'}",
+        f"msvc_crt: {_msvc_crt_lib() or 'not found'}",
+    ])
+
+
+_SLASH_HELP = """BLOODMES — Blood compiler slash command
+
+  /blood                      toolchain status (version, clang, lld-link, SDK, MSVC CRT)
+  /blood help                 this list
+  /blood status               same as no arguments
+  /blood test [args]          blood test, with a parsed summary line on top
+  /blood check | lint [args]  blood check / blood lint
+  /blood build [args]         blood build
+  /blood run [args]           blood run
+  /blood bench [args]         blood bench
+  /blood profile [args]       blood profile
+  /blood show | map | guide   blood show / map / guide
+  /blood pkg <args>           blood pkg add|remove|update|lock|fetch|why|info
+  /blood new <path>           blood new
+  /blood rewrite [args]       blood rewrite (list / preview / apply)
+  /blood cache [args]         blood cache prune
+  /blood toolchain [args]     blood toolchain list|use|install|default
+  /blood update-check         blood update --check
+
+Everything after the verb is passed to `blood` verbatim (quote paths with spaces).
+Runs in the nearest package.blood/workspace.blood project at or above the working directory,
+or the working directory itself when there is none; timeout is the plugin's timeout_seconds
+(capped at 300s here). The same work is available to the model through the blood_* tools."""
+
+
+@plugin.command("blood", "Drive the Blood compiler: /blood status | test | check | build | run | ...",
+                args_hint="<verb> [args]", argument_mode="text")
+def blood_slash(ctx: CommandContext, raw_args: str) -> str:
+    """Run a blood command from chat without the model: `/blood status` (default), `/blood help`,
+    or any blood verb with its arguments passed through verbatim (`/blood test -k division`,
+    `/blood build hello.main -o hello.exe`)."""
+    raw = (raw_args or "").strip()
+    blood, error = _blood_for(ctx)
+    if error:
+        return f"{error.get('error')}: {error.get('message')}"
+    if not raw or raw.lower() in ("help", "-h", "--help", "?"):
+        return _SLASH_HELP
+    try:
+        argv = shlex.split(raw, posix=True)
+    except ValueError as exc:
+        return f"could not parse arguments: {exc}"
+    if not argv:
+        return _SLASH_HELP
+    verb, rest = argv[0].lower(), argv[1:]
+    if verb == "status":
+        return _status_text(blood)
+    if verb in ("update-check", "update_check"):
+        verb, rest = "update", ["--check"] + rest
+    cwd, _ = _resolve_cwd({}, require_project=False)
+    try:
+        timeout = int(_setting(ctx, "timeout_seconds", DEFAULT_TIMEOUT) or DEFAULT_TIMEOUT)
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+    timeout = max(5, min(timeout, 300))
+    rawrun = run_blood(blood, [verb] + rest, cwd, timeout)
+    if not rawrun.get("ok", False):
+        return f"{rawrun.get('error')}: {rawrun.get('message')}"
+    stdout = rawrun.get("stdout") or ""
+    stderr = rawrun.get("stderr") or ""
+    lines: list[str] = []
+    if verb == "test":
+        summary = parse_test_summary(stdout, stderr)
+        if summary is not None:
+            verdict = "ok" if summary["failed"] == 0 and summary["picked"] > 0 and summary["refused"] < summary["picked"] else "fail"
+            lines.append(
+                f"blood test {verdict}: listed={summary['listed']} picked={summary['picked']} "
+                f"executed={summary['executed']} passed={summary['passed']} failed={summary['failed']} "
+                f"skipped={summary['skipped']} refused={summary['refused']}"
+            )
+    if not lines:
+        lines.append(f"blood {' '.join(argv)} -> exit {rawrun['exit_code']}")
+    body, clipped = _clip((stdout + stderr).strip(), 3500)
+    if body:
+        lines.append(body)
+    if clipped:
+        lines.append("[output truncated]")
+    return "\n".join(lines)
+
+
+__all__ = ["plugin", "blood_slash", "PLUGIN_NAME", "TOOLSET"]

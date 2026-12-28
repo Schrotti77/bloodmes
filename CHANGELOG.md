@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0
+
+- New `/blood` slash command (`@plugin.command("blood", argument_mode="text")`): works without the
+  model even when tools are hidden. `/blood` or `/blood status` prints the toolchain report
+  (version, clang, lld-link, Windows SDK, MSVC CRT); `/blood help` lists verbs; any other verb is
+  passed to `blood` verbatim (`/blood test -k division`, `/blood check`, `/blood build hello.main -o
+  hello.exe`, `/blood guide overview`, `/blood pkg why`, `/blood new "C:/x/y"`, `/blood
+  update-check`). Runs in the nearest project (or the working directory), timeout = the plugin's
+  `timeout_seconds` capped at 300 s; `/blood test` puts a parsed summary line on top.
+- `blood_status` shares `_status_text` with the slash command.
+- Tests 15/15: `test_slash_command` drives `/blood` through `TestHost.run_command` (help, status,
+  live `test`, `test -k greets`, `check`, `guide overview`, a bad verb, `new "<path>"`); the manifest
+  test asserts the `SlashCommand` extension is declared.
+
 ## 0.6.0
 
 - New tool `blood_rewrite` (14 tools): `action` = `list` / `preview` / `apply`; `to_version`,

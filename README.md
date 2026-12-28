@@ -4,8 +4,8 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
 [Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
-fourteen typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
-no network calls of the plugin's own.
+fourteen typed tools declared with the Hermes Python SDK (`hermes_sdk`), a `/blood` slash
+command, argv-only execution, no network calls of the plugin's own.
 
 ```bash
 hermes plugins install YAN-XBT/bloodmes
@@ -32,6 +32,27 @@ hermes plugins enable bloodmes
 | `blood_toolchain` | `blood toolchain list\|use\|install\|default` — list compilers or write the `toolchain:` pin into the project |
 
 It also ships Blood's official agent skill (registered as `bloodmes:blood`).
+
+## Slash command `/blood`
+
+Works without the model (even when tools are hidden):
+
+```
+/blood                       toolchain status (version, clang, lld-link, SDK, MSVC CRT)
+/blood help                  list the verbs
+/blood test [-k name]        blood test + a parsed summary line on top
+/blood check | lint          blood check / blood lint
+/blood build hello.main -o hello.exe
+/blood run hello.main -- a b
+/blood bench | profile | guide std | show ... | map ...
+/blood pkg why | add ...     blood pkg ...
+/blood new "C:/work/hello"   blood new
+/blood rewrite ... | cache prune | toolchain ... | update-check
+```
+
+Everything after the verb goes to `blood` verbatim (quote paths with spaces). It runs in the
+nearest `package.blood`/`workspace.blood` project at or above the working directory, otherwise the
+working directory; timeout is `timeout_seconds` capped at 300 s here.
 
 ## Why a plugin instead of just a skill
 
@@ -100,15 +121,17 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
 - `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
-  Hermes checkout) — **14/14**. Uses the SDK's `TestHost` + `FakeServices` and the real `blood`
+  Hermes checkout) — **15/15**. Uses the SDK's `TestHost` + `FakeServices` and the real `blood`
   CLI against a throwaway project: `new`, `test`, `test --list`, `test --json`, `check`, `lint`,
   `lint --json`, `lint --dead`, `run`, `run --dev`, `build`, a failing test reported as `failed=1`,
   `pkg add --dry-run --offline`, `pkg why`, `toolchain list`, `bench` (empty project and a real
   `bench_*` function, table and `--json`), `profile --json`, `fuzz` on a property test, `inspect`
-  (`map`/`show`/`guide` with `--json`), `cache prune --dry-run --json`, `rewrite --list`; plus unit
+  (`map`/`show`/`guide` with `--json`), `cache prune --dry-run --json`, `rewrite --list`, the `/blood`
+  slash command (`help`, `status`, `test`, `test -k greets`, `check`, `guide`, `new`, bad verb); plus unit
   tests for every argv shape (all new flags), the `update --check` exit-code states, the
   mirror-offline hint, and the JSON report parsers (`test`, `lint`, `bench`, `profile`, `cache`).
-- `hermes plugins doctor <dir> --ci` — `registrations: 14 tool(s), 0 hook(s)`.
+- `hermes plugins doctor <dir> --ci` — `registrations: 14 tool(s), 0 hook(s)`; the `/blood` slash
+  command is declared on the same `Plugin` object (`SlashCommand` extension, asserted by the tests).
 - `hermes plugins validate <dir> --require-sdk` — passed (SDK declarations match, security scan
   safe, declared tools match, no core overrides).
 - Every tool exercised from a live session via `hermes chat -q`.
