@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Add `docs/banner.jpg` (1200x600) and show it at the top of the README; the catalog entry pins it as
+  its card image.
+
 ## 0.3.0
 
 - Migrated to the Hermes Python SDK: `plugin = hermes_sdk.Plugin()`, seven `@plugin.tool`

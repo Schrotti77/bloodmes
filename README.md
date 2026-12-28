@@ -1,3 +1,5 @@
+![BLOODMES — Blood plugin for Hermes Agent](docs/banner.jpg)
+
 # BLOODMES
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
@@ -95,6 +97,7 @@ when no `blood` is found; without `hermes_sdk` the suite prints SKIP and exits 0
 
 ```
 plugin.yaml        manifest (tools, settings)
+docs/banner.jpg    1200x600 catalog banner
 __init__.py        hermes_sdk.Plugin with seven @plugin.tool declarations + plugin.skill("blood", ...)
 skills/blood/      bundled official Blood skill (MIT, from anomalyco/blood)
 tests/test_blood.py

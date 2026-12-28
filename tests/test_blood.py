@@ -113,7 +113,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.3.0" in text
+    assert "version: 0.3.1" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
