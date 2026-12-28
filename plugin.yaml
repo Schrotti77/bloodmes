@@ -1,7 +1,7 @@
 name: bloodmes
 label: BLOODMES
 kind: standalone
-version: 0.2.0
+version: 0.3.0
 author: YAN-XBT
 homepage: https://github.com/YAN-XBT/bloodmes
 description: >
@@ -11,15 +11,15 @@ description: >
   Resolves the blood executable even when the process PATH predates the install, runs every command
   as an argv list (no shell) in the project directory, and ships the official Blood skill.
   Requires a local Blood install; the plugin itself makes no network calls.
-requires_hermes: ">=0.22.0"
+requires_hermes: ">=1.1.0"
 provides_tools:
-  - blood_status
-  - blood_new
-  - blood_test
-  - blood_check
   - blood_build
-  - blood_run
+  - blood_check
   - blood_inspect
+  - blood_new
+  - blood_run
+  - blood_status
+  - blood_test
 provides_hooks: []
 config_schema:
   blood_path:

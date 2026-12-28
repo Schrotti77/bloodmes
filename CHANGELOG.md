@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Migrated to the Hermes Python SDK: `plugin = hermes_sdk.Plugin()`, seven `@plugin.tool`
+  declarations with `ToolParams` inputs (pydantic field descriptions become the JSON schema), and
+  `plugin.skill("blood", "skills/blood/SKILL.md")`. No legacy `register(ctx)` entry point.
+- `requires_hermes` is now `>=1.1.0` (first release line that ships `hermes_sdk`).
+- Tests use `hermes_sdk.testing.TestHost` + `FakeServices`; 8/8.
+- Tool results are returned as dicts (JSON-compatible objects) instead of pre-serialized strings.
+
 ## 0.2.0
 
 - `blood_status`: also searches the standard LLVM dirs (`C:\Program Files\LLVM\bin`) for `clang` and

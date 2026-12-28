@@ -1,22 +1,60 @@
-"""Offline test suite for the blood plugin (runs with or without pytest).
+"""Offline test suite for the BLOODMES plugin (SDK declarations + real blood CLI).
 
-Loads the package by path, registers it through a FakeCtx that mirrors PluginContext, then drives
-the recorded handlers directly and asserts on the JSON they return. Needs a real local blood
-install for the integration checks; those skip cleanly when none is found.
+Run with the Python that ships Hermes Agent, or add the Hermes checkout to PYTHONPATH:
+
+    python tests/test_blood.py
+
+Needs `hermes_sdk` (bundled with Hermes Agent >= 1.1.0). Tests that need a real `blood`
+executable skip cleanly when none is found.
 """
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
-import subprocess
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 _PKG_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_PKG_DIR.parent))
+
+
+def _ensure_sdk() -> None:
+    """Make `hermes_sdk` importable when Hermes Agent lives next to this Python."""
+    try:
+        import hermes_sdk  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    candidates: list[Path] = []
+    env_home = os.environ.get("HERMES_HOME")
+    if env_home:
+        candidates.append(Path(env_home) / "hermes-agent")
+    candidates.append(Path(sys.executable).resolve().parents[2])
+    candidates.append(Path.home() / ".hermes" / "hermes-agent")
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "hermes" / "hermes-agent")
+    for cand in candidates:
+        try:
+            if (cand / "hermes_sdk" / "__init__.py").is_file():
+                sys.path.insert(0, str(cand))
+                return
+        except OSError:
+            continue
+
+
+_ensure_sdk()
+
+try:
+    from hermes_sdk import Plugin
+    from hermes_sdk.testing import FakeServices, TestHost
+except ImportError:  # pragma: no cover - environment without Hermes Agent
+    print("SKIP: hermes_sdk is not importable. Run this with Hermes Agent's Python or set PYTHONPATH to the Hermes checkout.")
+    raise SystemExit(0)
 
 _spec = importlib.util.spec_from_file_location(
     "bloodmes",
@@ -28,32 +66,14 @@ sys.modules["bloodmes"] = blood
 _spec.loader.exec_module(blood)
 
 
-class FakeCtx:
-    """Mirrors the PluginContext surface the plugin uses (get_config is a per-key getter)."""
-
-    def __init__(self, settings: dict | None = None):
-        self.settings = dict(settings or {})
-        self.tools: dict[str, dict] = {}
-        self.skills: list[dict] = []
-
-    def get_config(self, key: str, default=None):
-        return self.settings.get(key, default)
-
-    def register_tool(self, name, toolset=None, schema=None, handler=None, **kw):
-        self.tools[name] = {"toolset": toolset, "schema": schema, "handler": handler, **kw}
-        return None
-
-    def register_skill(self, name, path, description="", **kw):
-        self.skills.append({"name": name, "path": str(path), "description": description})
-        return None
+# ------------------------------------------------------------------ helpers
 
 
 def _manifest_tools() -> list[str]:
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    lines = text.splitlines()
     out: list[str] = []
     grab = False
-    for line in lines:
+    for line in text.splitlines():
         if line.startswith("provides_tools:"):
             grab = True
             continue
@@ -65,44 +85,49 @@ def _manifest_tools() -> list[str]:
     return out
 
 
-def _registered() -> tuple[FakeCtx, dict]:
-    ctx = FakeCtx()
-    blood.register(ctx)
-    return ctx, ctx.tools
+def _host(settings: dict | None = None) -> TestHost:
+    return TestHost(blood.plugin, services=FakeServices(settings=settings or {}))
 
 
-def _call(tools: dict, name: str, args: dict | None = None) -> dict:
-    out = tools[name]["handler"](args or {})
-    assert isinstance(out, str), f"{name} returned {type(out)}, not str"
-    parsed = json.loads(out)
-    assert isinstance(parsed, dict)
-    return parsed
+def _call(host: TestHost, name: str, args: dict | None = None) -> dict:
+    result = host.call_tool(name, args or {})
+    assert isinstance(result, dict), f"{name} returned {type(result).__name__}, expected dict"
+    return result
 
 
 # ------------------------------------------------------------------ tests
 
 
-def test_manifest_matches_registration():
-    ctx, tools = _registered()
+def test_manifest_matches_declarations():
+    names = [tool.name for tool in blood.plugin.tools]
     declared = _manifest_tools()
-    assert declared == sorted(declared, key=lambda s: declared.index(s))
-    assert set(declared) == set(tools), f"manifest {declared} vs registered {list(tools)}"
-    for name, entry in tools.items():
-        assert entry["schema"]["name"] == name
-        assert entry["toolset"] == "blood"
-    assert ctx.skills and ctx.skills[0]["name"] == "blood"
-    assert Path(ctx.skills[0]["path"]).is_file()
+    assert set(names) == set(declared), f"manifest {declared} vs plugin {names}"
+    assert len(names) == len(declared) == 7
+    for tool in blood.plugin.tools:
+        assert tool.toolset == "blood", f"{tool.name} has toolset {tool.toolset!r}"
+        assert tool.emoji == "🩸"
+    skills = [ext for ext in blood.plugin.extensions if type(ext).__name__ == "Skill"]
+    assert len(skills) == 1 and skills[0].name == "blood", f"skills: {skills}"
+    assert (_PKG_DIR / skills[0].path).is_file()
+
+
+def test_manifest_version_and_floor():
+    text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
+    assert "version: 0.3.0" in text
+    assert 'requires_hermes: ">=1.1.0"' in text
+    assert "name: bloodmes" in text
 
 
 def test_schema_shapes():
-    _, tools = _registered()
-    for name, entry in tools.items():
-        params = entry["schema"]["parameters"]
-        assert params["type"] == "object"
+    for tool in blood.plugin.tools:
+        schema = tool.schema
+        params = schema["parameters"]
+        assert params["type"] == "object", f"{tool.name}: parameters not an object"
         assert isinstance(params.get("properties"), dict)
         assert isinstance(params.get("required"), list)
         for req in params["required"]:
-            assert req in params["properties"], f"{name}: required {req} missing from properties"
+            assert req in params["properties"], f"{tool.name}: required {req} missing from properties"
+        assert tool.description.strip(), f"{tool.name} has no description"
 
 
 def test_parse_test_summary():
@@ -120,15 +145,13 @@ def test_find_blood_and_missing_setting():
         print("  (skip) no local blood install")
         return
     assert Path(found).is_file()
-    # An explicit setting wins over the PATH lookup.
     assert blood.find_blood(found) == found
-    # A bogus setting falls back rather than failing.
     assert blood.find_blood("C:/does/not/exist/blood.exe") == found
 
 
 def test_status_reports_version():
-    _, tools = _registered()
-    r = _call(tools, "blood_status")
+    with _host() as host:
+        r = _call(host, "blood_status")
     if r.get("error") == "blood_not_found":
         print("  (skip) no local blood install")
         return
@@ -139,68 +162,68 @@ def test_status_reports_version():
 
 
 def test_error_paths():
-    _, tools = _registered()
-    r = _call(tools, "blood_new", {})
-    assert r["ok"] is False and r["error"] == "missing_argument"
-    r = _call(tools, "blood_test", {"project": "C:/definitely/not/here"})
-    assert r["ok"] is False and r["error"] == "project_not_found"
-    r = _call(tools, "blood_test", {"project": str(_PKG_DIR)})  # no package.blood here
-    if r.get("error") != "blood_not_found":
-        assert r["ok"] is False and r["error"] == "no_manifest"
-    r = _call(tools, "blood_check", {"mode": "nope"})
-    assert r["ok"] is False and r["error"] == "bad_argument"
+    with _host() as host:
+        r = _call(host, "blood_test", {"project": "C:/definitely/not/here"})
+        assert r["ok"] is False and r["error"] == "project_not_found"
+        r = _call(host, "blood_check", {"project": str(_PKG_DIR)})  # no package.blood here
+        if r.get("error") != "blood_not_found":
+            assert r["ok"] is False and r["error"] == "no_manifest"
+        # Invalid model arguments are refused before the tool runs.
+        raised = False
+        try:
+            host.call_tool("blood_new", {})
+        except Exception as exc:  # ArgumentError
+            raised = "invalid arguments" in str(exc).lower() or "blood_new" in str(exc)
+        assert raised, "blood_new with no path should be refused"
 
 
 def test_integration_project():
     """Create a throwaway project with the real blood CLI and exercise every tool on it."""
-    _, tools = _registered()
     if blood.find_blood() is None:
         print("  (skip) no local blood install")
         return
     base = Path(tempfile.mkdtemp(prefix="blood_plugin_"))
     proj = base / "hello"
-    r = _call(tools, "blood_new", {"path": str(proj)})
-    assert r["ok"] is True, r
-    assert (proj / "package.blood").is_file()
-    assert "main.blood" in r["files"]
+    try:
+        with _host() as host:
+            r = _call(host, "blood_new", {"path": str(proj)})
+            assert r["ok"] is True, r
+            assert (proj / "package.blood").is_file()
+            assert "main.blood" in r["files"]
 
-    r = _call(tools, "blood_test", {"project": str(proj)})
-    assert r["ok"] is True, r
-    assert r["summary"] and r["summary"]["failed"] == 0 and r["summary"]["passed"] >= 1
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["ok"] is True, r
+            assert r["summary"] and r["summary"]["failed"] == 0 and r["summary"]["passed"] >= 1
 
-    r = _call(tools, "blood_test", {"project": str(proj), "list_only": True})
-    assert r["ok"] is True, r
-    assert "greets" in r["stdout"] and r["summary"]["listed"] >= 1
+            r = _call(host, "blood_test", {"project": str(proj), "list_only": True})
+            assert r["ok"] is True, r
+            assert "greets" in r["stdout"] and r["summary"]["listed"] >= 1
 
-    r = _call(tools, "blood_check", {"project": str(proj), "mode": "check"})
-    assert r["ok"] is True, r
-    r = _call(tools, "blood_check", {"project": str(proj), "mode": "lint"})
-    assert r["ok"] is True, r
+            r = _call(host, "blood_check", {"project": str(proj), "mode": "check"})
+            assert r["ok"] is True, r
+            r = _call(host, "blood_check", {"project": str(proj), "mode": "lint"})
+            assert r["ok"] is True, r
 
-    r = _call(tools, "blood_inspect", {"action": "guide", "topic": "std"})
-    assert r["ok"] is True and "std" in r["stdout"].lower()
+            r = _call(host, "blood_inspect", {"action": "guide", "topic": "std"})
+            assert r["ok"] is True and "std" in r["stdout"].lower()
 
-    r = _call(tools, "blood_run", {"project": str(proj)})
-    assert r["ok"] is True, r
-    assert r["stdout"].strip(), "blood run produced no stdout"
+            r = _call(host, "blood_run", {"project": str(proj)})
+            assert r["ok"] is True, r
+            assert r["stdout"].strip(), "blood run produced no stdout"
 
-    r = _call(tools, "blood_build", {"project": str(proj), "out": "hello.exe", "release": True})
-    assert r["ok"] is True, r
-    if os.name == "nt":
-        assert r["artifact_exists"] is True
+            r = _call(host, "blood_build", {"project": str(proj), "out": "hello.exe", "release": True})
+            assert r["ok"] is True, r
+            if os.name == "nt":
+                assert r["artifact_exists"] is True
 
-    # A property test that fails must surface as ok=False with failed=1.
-    test_file = proj / "probe_tests.blood"
-    test_file.write_text(
-        'test "always fails" {\n    let n: u64 = 1\n    assert n == 2\n}\n', encoding="utf-8"
-    )
-    r = _call(tools, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"]})
-    assert r["ok"] is False and r["summary"]["failed"] == 1, r
-
-    # Cleanup: remove the throwaway tree.
-    import shutil
-
-    shutil.rmtree(base, ignore_errors=True)
+            # A failing test must surface as ok=False with failed=1.
+            (proj / "probe_tests.blood").write_text(
+                'test "always fails" {\n    let n: u64 = 1\n    assert n == 2\n}\n', encoding="utf-8"
+            )
+            r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"]})
+            assert r["ok"] is False and r["summary"]["failed"] == 1, r
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def _main() -> int:

@@ -2,7 +2,8 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
 [Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
-seven typed tools, argv-only execution, no network calls of the plugin's own.
+seven typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
+no network calls of the plugin's own.
 
 ```bash
 hermes plugins install YAN-XBT/bloodmes
@@ -48,6 +49,7 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 
 ## Requirements
 
+- Hermes Agent `>= 1.1.0` (the release that ships `hermes_sdk`).
 - A local Blood installation (release `0.0.25` or newer):
   Windows → `tools/install/install.ps1`; macOS/Linux → `install.sh`.
 - Native builds: Clang 16+ and (Windows) MSVC Build Tools + Windows SDK. `engine: "vm"` tests and
@@ -57,11 +59,13 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
-- `python tests/test_blood.py` — 7/7 (uses the real `blood` CLI against a throwaway project:
-  `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, and a failing test reported as
-  `failed=1`).
+- `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
+  Hermes checkout) — 8/8. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
+  against a throwaway project: `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, a
+  failing test reported as `failed=1`, and invalid arguments refused before the tool runs.
 - `hermes plugins doctor <dir> --ci` — `registrations: 7 tool(s), 0 hook(s)`.
-- `hermes plugins validate <dir>` — passed (security scan safe, declared tools match, no core overrides).
+- `hermes plugins validate <dir> --require-sdk` — passed (SDK declarations match, security scan
+  safe, declared tools match, no core overrides).
 - Every tool exercised from a live session via `hermes chat -q`.
 
 macOS/Linux resolution follows Blood's standard install locations (`~/.blood/bin/blood`,
@@ -73,9 +77,10 @@ macOS/Linux resolution follows Blood's standard install locations (`~/.blood/bin
 python tests/test_blood.py
 ```
 
-Loads the package by path, registers it through a `FakeCtx` mirroring `PluginContext`, asserts the
-manifest matches what `register()` registers, then drives the handlers directly. Tests that need the
-real compiler skip cleanly when no `blood` is found.
+Loads the package by path, imports `hermes_sdk` (from Hermes Agent's Python or the checkout next to
+it), checks that `plugin.yaml` lists exactly the declarations the SDK `Plugin` exports, then drives
+`plugin.tools` through `TestHost`/`FakeServices`. Tests that need the real compiler skip cleanly
+when no `blood` is found; without `hermes_sdk` the suite prints SKIP and exits 0.
 
 ## What it touches
 
@@ -90,7 +95,7 @@ real compiler skip cleanly when no `blood` is found.
 
 ```
 plugin.yaml        manifest (tools, settings)
-__init__.py        all seven tools + registration
+__init__.py        hermes_sdk.Plugin with seven @plugin.tool declarations + plugin.skill("blood", ...)
 skills/blood/      bundled official Blood skill (MIT, from anomalyco/blood)
 tests/test_blood.py
 ```
