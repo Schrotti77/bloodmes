@@ -832,6 +832,12 @@ def blood_pkg(ctx: ToolCall, inputs: BloodPkgInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
+    if "mirror unavailable offline" in (out + err).lower():
+        payload["hint"] = (
+            "Blood has not fetched its package mirror yet (a fresh machine or cache): call "
+            "blood_pkg again with the same arguments and offline=false — dry_run=true is enough — "
+            "to populate it; offline works after that one online run."
+        )
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.1
+
+- `blood_pkg`: when Blood answers `Git mirror unavailable offline` (a machine that has never
+  fetched its package mirror), the result carries a `hint`: rerun the same call with
+  `offline=false` — `dry_run=true` is enough — to populate the mirror; offline works after that.
+- `tests/test_blood.py`: `test_integration_project` no longer fails on a clean machine. The
+  offline dry-run probe now detects that message, retries the dry-run without `offline`, and
+  skips the probe with a note when even that has no network. New `test_pkg_mirror_offline_hint`
+  covers the hint; 12/12.
+- README: the suite also passes on Linux x86-64 once the package mirror is cached.
+
 ## 0.4.0
 
 - Four new tools (7 -> 11):

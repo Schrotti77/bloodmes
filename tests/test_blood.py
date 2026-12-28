@@ -113,7 +113,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.4.0" in text
+    assert "version: 0.4.1" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -245,11 +245,23 @@ def test_integration_project():
 
             # Dependencies: a dry-run add resolves offline and edits nothing; why on a dep that is
             # not in package.lock reports ok=False with blood's own message.
+            # A clean machine has never fetched Blood's package mirror, so the offline probe fails
+            # with "Git mirror unavailable offline" until one online run populates it: retry the
+            # dry-run without offline, and skip the probe when even that cannot reach the network.
             before = (proj / "package.blood").read_text(encoding="utf-8")
             r = _call(host, "blood_pkg", {"project": str(proj), "action": "add", "name": "csv",
                                           "dry_run": True, "offline": True})
-            assert r["ok"] is True and "csv" in r["stdout"], r
-            assert (proj / "package.blood").read_text(encoding="utf-8") == before
+            if not r["ok"] and "mirror unavailable offline" in (r["stdout"] + r["stderr"]).lower():
+                print("  (note) package mirror not cached; retrying the dry-run without offline")
+                r = _call(host, "blood_pkg", {"project": str(proj), "action": "add", "name": "csv",
+                                              "dry_run": True})
+                if not r["ok"]:
+                    print("  (skip) pkg dry-run needs the network on a fresh machine: "
+                          + (r["stdout"] + r["stderr"]).strip()[:120])
+                    r = None
+            if r is not None:
+                assert r["ok"] is True and "csv" in r["stdout"], r
+                assert (proj / "package.blood").read_text(encoding="utf-8") == before
             r = _call(host, "blood_pkg", {"project": str(proj), "action": "why", "name": "csv"})
             assert r["ok"] is False and "csv" in (r["stdout"] + r["stderr"]), r
 
@@ -324,6 +336,34 @@ def test_argv_shapes():
             assert flag in bench, (flag, bench)
         assert calls[5] == ["update", "--check"]
         assert upd["state"] == "current" and upd["ok"] is True
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_pkg_mirror_offline_hint():
+    """The Git-mirror-offline message gets a hint telling the agent to retry without offline."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    base = Path(tempfile.mkdtemp(prefix="blood_plugin_mirror_"))
+    try:
+        (base / "package.blood").write_text('Package {\n    name: "probe"\n}\n', encoding="utf-8")
+        real = blood.run_blood
+        blood.run_blood = lambda binary, args, cwd, timeout: {
+            "ok": True,
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "pkg: Git mirror unavailable offline for https://github.com/anomalyco/blood.git\n",
+            "timeout": False,
+        }
+        try:
+            with _host() as host:
+                r = _call(host, "blood_pkg", {"project": str(base), "action": "add", "name": "csv",
+                                              "dry_run": True, "offline": True})
+        finally:
+            blood.run_blood = real
+        assert r["ok"] is False and r["exit_code"] == 1, r
+        assert "hint" in r and "offline=false" in r["hint"], r
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
