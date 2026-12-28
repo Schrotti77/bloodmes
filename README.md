@@ -1,0 +1,100 @@
+# BLOODMES
+
+A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
+[Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
+seven typed tools, argv-only execution, no network calls of the plugin's own.
+
+```bash
+hermes plugins install YAN-XBT/bloodmes
+hermes plugins enable bloodmes
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `blood_status` | Finds the `blood` executable, reports its version and whether `clang` / `lld-link` are reachable |
+| `blood_new` | `blood new <path>` — creates a project (`--name`, `--lib`, `--workspace`) |
+| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts |
+| `blood_check` | `blood check` or `blood lint` (optional `--fix`, `--dry-run`) |
+| `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target …]` |
+| `blood_run` | `blood run [ENTRY] [-- ARGS…]` |
+| `blood_inspect` | `blood show`, `blood map`, `blood guide` — signatures, docs, code maps, offline guides |
+
+It also ships Blood's official agent skill (registered as `bloodmes:blood`).
+
+## Why a plugin instead of just a skill
+
+- **One round trip, typed arguments** — no shell quoting, no `export PATH=…` per call.
+- **Finds the compiler** even when the host process PATH predates the install: PATH, then the
+  standard install dirs, then (Windows) the user PATH from the registry.
+- **Parsed results** — `blood_test` returns structured counts, plus a hint when a test is refused
+  because of the engine (`seed`/`Tape` property tests and `Deterministic` task tests need
+  `engine: "vm"`; host-effect tests such as `dbg`, `MemFs`, `Stdio` need `engine: "native"`).
+- **Safe execution** — argv lists only (`shell=False`), per-call timeout, output clipping, runs in
+  the resolved project directory (nearest `package.blood`/`workspace.blood`).
+
+## Settings (`plugins.entries.bloodmes.settings`)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `blood_path` | `""` | Explicit path to `blood` / `blood.exe`; empty = PATH, then standard install dirs |
+| `default_engine` | `native` | `native` or `vm` |
+| `timeout_seconds` | `300` | Per-command timeout (capped at 1800) |
+
+```bash
+hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppData/Local/Programs/Blood/bin/blood.exe"
+```
+
+## Requirements
+
+- A local Blood installation (release `0.0.25` or newer):
+  Windows → `tools/install/install.ps1`; macOS/Linux → `install.sh`.
+- Native builds: Clang 16+ and (Windows) MSVC Build Tools + Windows SDK. `engine: "vm"` tests and
+  `blood guide`/`blood show` work without a linker.
+
+## Verified
+
+Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
+
+- `python tests/test_blood.py` — 7/7 (uses the real `blood` CLI against a throwaway project:
+  `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, and a failing test reported as
+  `failed=1`).
+- `hermes plugins doctor <dir> --ci` — `registrations: 7 tool(s), 0 hook(s)`.
+- `hermes plugins validate <dir>` — passed (security scan safe, declared tools match, no core overrides).
+- Every tool exercised from a live session via `hermes chat -q`.
+
+macOS/Linux resolution follows Blood's standard install locations (`~/.blood/bin/blood`,
+`~/.local/blood/blood`, PATH) but the suite has only been run on Windows.
+
+## Tests
+
+```bash
+python tests/test_blood.py
+```
+
+Loads the package by path, registers it through a `FakeCtx` mirroring `PluginContext`, asserts the
+manifest matches what `register()` registers, then drives the handlers directly. Tests that need the
+real compiler skip cleanly when no `blood` is found.
+
+## What it touches
+
+- Runs the local `blood` binary as a subprocess (argv list, `shell=False`) inside the project dir.
+- Reads: the plugin's bundled skill files; on Windows the `HKCU\Environment\Path` value to locate a
+  fresh install.
+- Writes: nothing of its own beyond the user's own Blood commands (`blood new`, `blood build -o`,
+  `blood lint --fix` write where Blood writes).
+- No network requests, no credentials, no telemetry.
+
+## Layout
+
+```
+plugin.yaml        manifest (tools, settings)
+__init__.py        all seven tools + registration
+skills/blood/      bundled official Blood skill (MIT, from anomalyco/blood)
+tests/test_blood.py
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). The bundled skill text belongs to the Blood project (MIT).

@@ -1,0 +1,39 @@
+name: bloodmes
+label: BLOODMES
+kind: standalone
+version: 0.2.0
+author: YAN-XBT
+homepage: https://github.com/YAN-XBT/bloodmes
+description: >
+  BLOODMES — drive the Blood language compiler (blood-lang.org) from Hermes: create projects, run
+  `blood test` (parsed pass/fail counts), `blood check` / `blood lint`, `blood build`, `blood run`,
+  and read signatures, code maps and offline guides with `blood show` / `blood map` / `blood guide`.
+  Resolves the blood executable even when the process PATH predates the install, runs every command
+  as an argv list (no shell) in the project directory, and ships the official Blood skill.
+  Requires a local Blood install; the plugin itself makes no network calls.
+requires_hermes: ">=0.22.0"
+provides_tools:
+  - blood_status
+  - blood_new
+  - blood_test
+  - blood_check
+  - blood_build
+  - blood_run
+  - blood_inspect
+provides_hooks: []
+config_schema:
+  blood_path:
+    type: str
+    default: ""
+    label: Path to the blood executable
+    description: "Optional. Full path to blood.exe / blood. Empty means: search PATH, then the standard install directories."
+  default_engine:
+    type: str
+    default: "native"
+    label: Default test engine
+    description: "native (real compiled tests) or vm (no Clang needed, faster, skips native codegen)."
+  timeout_seconds:
+    type: int
+    default: 300
+    label: Command timeout
+    description: "How long a single blood command may run before it is killed, in seconds."
