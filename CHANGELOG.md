@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0
+
+- New tool `blood_profile` (12 tools): `blood profile [ENTRY] [TARGET...]` with `release`, `sample`,
+  `lines`, `callers`, `alloc`, `limit`, `runs`, `warmup`, `json`; `json=true` returns a trimmed
+  `report` (verdict, runs, findings, hot functions).
+- `blood_test`: `fuzz` (`"50"` / `"2s"`), `seeds` (`"3"` / `"0:8"`), `replay`, `trace`, `fail_fast`
+  (`-x`), `show_output`, `slowest`, `exact`, `json`. `fuzz`/`trace` switch the engine to `vm`
+  automatically (an explicit `engine="native"` is refused with `bad_argument`); `json=true` returns
+  a trimmed `report` (counts, per-test rows, refusals) and still fills `summary` from it.
+- `blood_check`: `json=true` returns a trimmed `report` (lint counts + findings; check verdict +
+  packages).
+- `blood_build`: `opt` (0-3 / s / z), `lto` (off / thin / full), `sanitizer` (asan / tsan / ubsan),
+  `symbols`, `emit_header`.
+- `blood_bench`: `json=true` returns per-benchmark rows (median/p95 ns, allocs, peak RSS, checksum).
+- `blood_status`: reports `windows_sdk` (newest installed SDK version) and `msvc_crt` (path of
+  `vcruntime.lib` in the newest MSVC toolset) so a native link failure is diagnosed before a build.
+- JSON report helpers `_parse_json_text`, `parse_test_report`, `parse_lint_report`,
+  `parse_bench_report`, `parse_profile_report`. The `json` input is a pydantic field alias
+  (`as_json` internally), so it does not shadow `BaseModel.json`.
+- Tests 12 -> 14: parser unit tests, argv-shape tests for every new flag, and live integration runs
+  of `bench --json`, `test --json`, `lint --json`, `profile --json` and `fuzz` on a property test.
+
 ## 0.4.1
 
 - `blood_pkg`: when Blood answers `Git mirror unavailable offline` (a machine that has never

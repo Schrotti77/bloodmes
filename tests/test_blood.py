@@ -11,6 +11,7 @@ executable skip cleanly when none is found.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import shutil
 import sys
@@ -102,7 +103,7 @@ def test_manifest_matches_declarations():
     names = [tool.name for tool in blood.plugin.tools]
     declared = _manifest_tools()
     assert set(names) == set(declared), f"manifest {declared} vs plugin {names}"
-    assert len(names) == len(declared) == 11
+    assert len(names) == len(declared) == 12
     for tool in blood.plugin.tools:
         assert tool.toolset == "blood", f"{tool.name} has toolset {tool.toolset!r}"
         assert tool.emoji == "🩸"
@@ -113,7 +114,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.4.1" in text
+    assert "version: 0.5.0" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -159,6 +160,9 @@ def test_status_reports_version():
     assert "blood" in r["version"].lower()
     if os.name == "nt" and Path("C:/Program Files/LLVM/bin/clang.exe").is_file():
         assert r["clang"] and r["lld_link"], r
+    assert "windows_sdk" in r and "msvc_crt" in r, r
+    if os.name == "nt":
+        assert r["windows_sdk"] is None or str(r["windows_sdk"]).split(".")[0].isdigit(), r
 
 
 def test_parse_update_check():
@@ -283,6 +287,32 @@ def test_integration_project():
             r = _call(host, "blood_bench", {"project": str(proj), "filter": "inc",
                                             "samples": 2, "min_ms": 10})
             assert r["ok"] is True and "bench_inc" in r["stdout"], r
+            r = _call(host, "blood_bench", {"project": str(proj), "filter": "inc",
+                                            "samples": 2, "min_ms": 5, "json": True})
+            assert r["ok"] is True, r
+            rep = r.get("report") or {}
+            assert rep.get("benchmarks") and rep["benchmarks"][0]["name"].endswith("bench_inc"), rep
+            assert rep["benchmarks"][0]["median_ns_per_iter"] is not None, rep
+
+            # Structured --json output for test / lint / profile.
+            r = _call(host, "blood_test", {"project": str(proj), "json": True})
+            assert r["ok"] is True and r["summary"]["passed"] >= 1, r
+            rep = r["report"]
+            assert rep["counts"]["passed"] >= 1, rep
+            assert any("greets" in (t["name"] or "") for t in rep["tests"]), rep
+            r = _call(host, "blood_check", {"project": str(proj), "mode": "lint", "json": True})
+            assert r["ok"] is True and isinstance(r.get("report", {}).get("findings"), list), r
+            r = _call(host, "blood_profile", {"project": str(proj), "entry": "hello.main", "json": True, "runs": 1})
+            assert r["ok"] is True, r
+            assert r["report"]["runs"] == 1, r["report"]
+
+            # Fuzzing a property test: the tool switches to the VM engine on its own.
+            (proj / "prop.blood").write_text(
+                'namespace hello\n\ntest "prop even split" (seed: u64, mut random: std.Tape) {\n'
+                '    let n = random.pick(100)\n    assert (n / 2) * 2 <= n\n}\n', encoding="utf-8")
+            r = _call(host, "blood_test", {"project": str(proj), "targets": ["prop.blood"], "fuzz": "50"})
+            assert r["ok"] is True and r["summary"]["passed"] >= 1, r
+            (proj / "prop.blood").unlink()
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -385,6 +415,106 @@ def test_update_check_states():
             assert r["state"] == state and r["ok"] is ok, r
     finally:
         blood.run_blood = real
+
+
+def test_parse_json_reports():
+    sample_test = {
+        "ok": True, "listed": 0, "picked": 2, "executed": 2, "passed": 1, "failed": 1,
+        "skipped": 0, "refused": 0, "cached": 0, "exit_code": 0,
+        "choices": [
+            {"name": "a", "engine": "vm", "cases": 50, "cached": False, "tier": "RunDependent",
+             "refusal": "", "observation": {"stop": "Complete"}},
+            {"name": "b", "engine": "native", "cases": 1, "cached": True, "tier": "Direct",
+             "refusal": "host", "observation": {}},
+        ],
+        "refusals": [{"name": "b", "reason": "host"}],
+    }
+    parsed = blood._parse_json_text("noise line\n" + json.dumps(sample_test) + "\n")
+    assert parsed and parsed["picked"] == 2
+    rep = blood.parse_test_report(parsed)
+    assert rep["counts"]["passed"] == 1 and rep["tests_total"] == 2
+    assert rep["tests"][0]["name"] == "a" and rep["tests"][0]["stop"] == "Complete"
+    assert rep["tests"][1]["refusal"] == "host" and rep["tests"][1]["cached"] is True
+    assert rep["refusals"] == [{"name": "b", "reason": "host"}]
+    lint = {"schema_version": 1, "count": 1, "errors": 0, "warnings": 1, "advice": 0, "findings": [
+        {"rule": "silent_catch", "severity": "warning", "tier": "correctness", "def_name": "f",
+         "span": {"file": "a.blood", "line": 10}, "message": "m", "fixable": False}]}
+    lr = blood.parse_lint_report(lint)
+    assert lr["count"] == 1 and lr["findings"][0]["rule"] == "silent_catch" and lr["findings"][0]["line"] == 10
+    bench = {"ok": True, "benchmarks": [{
+        "name": "b.bench_inc", "stats": {"median_ns_per_iter": 0.5, "p95_ns_per_iter": 0.6, "allocs_per_iter": 0.0},
+        "peak_rss_bytes": 1024, "checksum": 7}]}
+    br = blood.parse_bench_report(bench)
+    assert br["benchmarks"][0]["median_ns_per_iter"] == 0.5 and br["benchmarks"][0]["checksum"] == 7
+    prof = {"ok": True, "schema": "blood.profile.v1", "exit_code": 0, "failure": None, "note": None,
+            "summary": {"runs": 6}, "findings": [{"kind": "LoopTrap"}], "hot": []}
+    pr = blood.parse_profile_report(prof)
+    assert pr["runs"] == 6 and pr["findings_total"] == 1 and pr["ok"] is True
+    assert blood._parse_json_text("no json here") is None
+
+
+def test_extended_argv_shapes():
+    """blood_test / blood_build / blood_check / blood_bench / blood_profile build the exact argv."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    base = Path(tempfile.mkdtemp(prefix="blood_plugin_argv2_"))
+    try:
+        (base / "package.blood").write_text('Package {\n    name: "probe"\n}\n', encoding="utf-8")
+        real = blood.run_blood
+        calls: list[list[str]] = []
+
+        def fake(binary, args, cwd, timeout):
+            calls.append(list(args))
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": "", "timeout": False}
+
+        blood.run_blood = fake
+        try:
+            with _host() as host:
+                _call(host, "blood_test", {
+                    "project": str(base), "targets": ["t.blood"], "fuzz": "2s", "fail_fast": True,
+                    "show_output": True, "slowest": 3, "exact": True, "json": True,
+                })
+                r = _call(host, "blood_test", {"project": str(base), "fuzz": "2s", "engine": "native"})
+                _call(host, "blood_test", {"project": str(base), "replay": "bt1_x", "trace": True})
+                _call(host, "blood_check", {"project": str(base), "mode": "lint", "json": True})
+                _call(host, "blood_build", {
+                    "project": str(base), "entry": "p.main", "opt": "3", "lto": "thin",
+                    "sanitizer": "asan", "symbols": True, "emit_header": "p.h",
+                    "emit": "cdylib", "out": "p.dll",
+                })
+                _call(host, "blood_bench", {"project": str(base), "json": True, "filter": "inc"})
+                _call(host, "blood_profile", {
+                    "project": str(base), "entry": "p.main", "release": True, "limit": 4,
+                    "runs": 2, "warmup": 1, "json": True, "alloc": True, "callers": "src",
+                })
+        finally:
+            blood.run_blood = real
+
+        assert r["ok"] is False and r["error"] == "bad_argument", r
+        fuzz_argv = calls[0]
+        assert fuzz_argv[:2] == ["test", "t.blood"], fuzz_argv
+        assert fuzz_argv[fuzz_argv.index("--engine") + 1] == "vm", fuzz_argv
+        for flag in ("--fuzz", "-x", "--show-output", "--slowest", "--exact", "--json"):
+            assert flag in fuzz_argv, (flag, fuzz_argv)
+        assert fuzz_argv[fuzz_argv.index("--fuzz") + 1] == "2s"
+        assert fuzz_argv[fuzz_argv.index("--slowest") + 1] == "3"
+        replay_argv = calls[1]
+        assert "--trace" in replay_argv and "--replay" in replay_argv and "bt1_x" in replay_argv, replay_argv
+        assert replay_argv[replay_argv.index("--engine") + 1] == "vm", replay_argv
+        assert calls[2][0] == "lint" and "--json" in calls[2], calls[2]
+        build_argv = calls[3]
+        for flag in ("--opt", "--lto", "--asan", "--symbols", "--emit-header", "--emit", "-o"):
+            assert flag in build_argv, (flag, build_argv)
+        assert build_argv[build_argv.index("--opt") + 1] == "3"
+        assert build_argv[build_argv.index("--emit-header") + 1] == "p.h"
+        assert calls[4][0] == "bench" and "--json" in calls[4] and "inc" in calls[4], calls[4]
+        prof_argv = calls[5]
+        assert prof_argv[:2] == ["profile", "p.main"], prof_argv
+        for flag in ("--release", "--limit", "--runs", "--warmup", "--json", "--alloc", "--callers"):
+            assert flag in prof_argv, (flag, prof_argv)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def _main() -> int:

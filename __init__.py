@@ -25,6 +25,7 @@ Ships the official Blood skill (skills/blood/SKILL.md + references) as `bloodmes
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -353,6 +354,171 @@ def _blood_for(ctx: ToolCall) -> tuple[str | None, dict[str, Any] | None]:
     return blood, None
 
 
+def _parse_json_text(text: str) -> dict[str, Any] | None:
+    """Parse a blood --json body: whole text, the last JSON line, or the first {...} object."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    try:
+        value = json.loads(t)
+        if isinstance(value, dict):
+            return value
+    except Exception:
+        pass
+    for line in reversed(t.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    return value
+            except Exception:
+                continue
+    start, end = t.find("{"), t.rfind("}")
+    if start != -1 and end > start:
+        try:
+            value = json.loads(t[start:end + 1])
+            if isinstance(value, dict):
+                return value
+        except Exception:
+            pass
+    return None
+
+
+def parse_test_report(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Trim `blood test --json` to counts, per-test rows and refusals."""
+    choices = parsed.get("choices") or []
+    tests: list[dict[str, Any]] = []
+    for c in choices[:200]:
+        if not isinstance(c, dict):
+            continue
+        obs = c.get("observation") if isinstance(c.get("observation"), dict) else {}
+        tests.append({
+            "name": c.get("name"),
+            "engine": c.get("engine"),
+            "cases": c.get("cases"),
+            "cached": bool(c.get("cached")),
+            "tier": c.get("tier"),
+            "refusal": c.get("refusal") or "",
+            "stop": obs.get("stop") or "",
+        })
+    counts = {k: parsed.get(k) for k in (
+        "ok", "listed", "picked", "executed", "passed", "failed", "skipped", "refused",
+        "cached", "exit_code", "requested_engine", "release",
+    ) if k in parsed}
+    refusals = parsed.get("refusals") or []
+    return {
+        "counts": counts,
+        "tests": tests,
+        "tests_total": len(choices),
+        "refusals": refusals[:50] if isinstance(refusals, list) else [],
+    }
+
+
+def parse_lint_report(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Trim `blood lint --json` to its counts and the first findings."""
+    findings = parsed.get("findings") or []
+    rows = []
+    for f in findings[:50]:
+        if not isinstance(f, dict):
+            continue
+        span = f.get("span") if isinstance(f.get("span"), dict) else {}
+        rows.append({
+            "rule": f.get("rule"), "severity": f.get("severity"), "tier": f.get("tier"),
+            "def_name": f.get("def_name"), "file": span.get("file"), "line": span.get("line"),
+            "message": f.get("message"), "fixable": bool(f.get("fixable")),
+        })
+    return {
+        "count": parsed.get("count"), "errors": parsed.get("errors"),
+        "warnings": parsed.get("warnings"), "advice": parsed.get("advice"),
+        "findings": rows, "findings_total": len(findings),
+    }
+
+
+def parse_bench_report(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Trim `blood bench --json` to one row per benchmark."""
+    rows = []
+    for b in (parsed.get("benchmarks") or [])[:100]:
+        if not isinstance(b, dict):
+            continue
+        stats = b.get("stats") if isinstance(b.get("stats"), dict) else {}
+        rows.append({
+            "name": b.get("name"),
+            "median_ns_per_iter": stats.get("median_ns_per_iter"),
+            "p95_ns_per_iter": stats.get("p95_ns_per_iter"),
+            "allocs_per_iter": stats.get("allocs_per_iter"),
+            "peak_rss_bytes": b.get("peak_rss_bytes"),
+            "checksum": b.get("checksum"),
+        })
+    return {"ok": bool(parsed.get("ok")), "benchmarks": rows,
+            "error": parsed.get("error"), "message": parsed.get("message")}
+
+
+def parse_profile_report(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Trim `blood profile --json` to the verdict, run count and first findings."""
+    findings = parsed.get("findings") or []
+    hot = parsed.get("hot") or []
+    summary = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else {}
+    return {
+        "ok": bool(parsed.get("ok")),
+        "schema": parsed.get("schema"),
+        "exit_code": parsed.get("exit_code"),
+        "failure": parsed.get("failure"),
+        "note": parsed.get("note"),
+        "runs": summary.get("runs"),
+        "findings": findings[:20] if isinstance(findings, list) else [],
+        "findings_total": len(findings) if isinstance(findings, list) else 0,
+        "hot": hot[:20] if isinstance(hot, list) else [],
+    }
+
+
+def _windows_sdk_version() -> str | None:
+    """Newest installed Windows SDK version whose ucrt x64 libs exist, or None."""
+    if sys.platform != "win32":
+        return None
+    roots = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Windows Kits" / "10" / "Lib",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Windows Kits" / "10" / "Lib",
+    ]
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            versions = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+        except OSError:
+            continue
+        for v in versions:
+            if (v / "ucrt" / "x64" / "ucrt.lib").is_file():
+                return v.name
+    return None
+
+
+def _msvc_crt_lib() -> str | None:
+    """vcruntime.lib path from the newest Visual Studio / Build Tools MSVC toolset, or None."""
+    if sys.platform != "win32":
+        return None
+    roots = [
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft Visual Studio",
+    ]
+    best: tuple[str, str] | None = None
+    for root in roots:
+        try:
+            if not root.is_dir():
+                continue
+            candidates = list(root.glob("*/*/VC/Tools/MSVC/*"))
+        except OSError:
+            continue
+        for vc in candidates:
+            lib = vc / "lib" / "x64" / "vcruntime.lib"
+            try:
+                if lib.is_file() and (best is None or vc.name > best[0]):
+                    best = (vc.name, str(lib))
+            except OSError:
+                continue
+    return best[1] if best else None
+
+
 # ---------------------------------------------------------------- inputs
 
 
@@ -382,6 +548,15 @@ class BloodTestInputs(ToolParams):
     release: bool = Field(default=False, description="Optimized build (--release).")
     list_only: bool = Field(default=False, description="List matching tests without running them (--list).")
     all_reaching: bool = Field(default=False, description="Allow wide selections over 500 tests (--all-reaching).")
+    fuzz: str = Field(default="", description='Fuzz property tests for N cases or a duration, e.g. "50" or "2s" (--fuzz).')
+    seeds: str = Field(default="", description='Seeded-test runs: N or START:COUNT, e.g. "3" or "0:8" (--seeds).')
+    replay: str = Field(default="", description="Replay one printed bt1_ token strictly (--replay).")
+    trace: bool = Field(default=False, description="Trace one VM run (--trace); pass exactly one target or use replay.")
+    fail_fast: bool = Field(default=False, description="Stop after the first failing test (-x).")
+    show_output: bool = Field(default=False, description="Include test stdout/stderr in the report (--show-output).")
+    slowest: Optional[int] = Field(default=None, description="Also list the N slowest tests (--slowest N).")
+    exact: bool = Field(default=False, description="Match -k filters exactly instead of by substring (--exact).")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (counts, per-test rows, refusals).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -391,6 +566,7 @@ class BloodCheckInputs(ToolParams):
     targets: list[str] = Field(default_factory=list, description="Optional paths or symbols to check.")
     fix: bool = Field(default=False, description="lint only: apply fixes (--fix).")
     dry_run: bool = Field(default=False, description="lint --fix only: show what would change (--dry-run).")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (lint: counts + findings; check: verdict + packages).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -402,6 +578,11 @@ class BloodBuildInputs(ToolParams):
     target: str = Field(default="", description="Target triple, e.g. wasm32-wasip1 or x86_64-pc-windows-msvc.")
     dev: bool = Field(default=False, description="Unoptimized build (--dev).")
     release: bool = Field(default=False, description="Optimized release build (--release).")
+    opt: Optional[Literal["0", "1", "2", "3", "s", "z"]] = Field(default=None, description="Optimization level: 0-3, s (size) or z (smaller) (--opt).")
+    lto: Optional[Literal["off", "thin", "full"]] = Field(default=None, description="Link-time optimization (--lto).")
+    sanitizer: Optional[Literal["asan", "tsan", "ubsan"]] = Field(default=None, description="Build with a sanitizer (--asan / --tsan / --ubsan).")
+    symbols: bool = Field(default=False, description="Keep symbols in the build (--symbols).")
+    emit_header: str = Field(default="", description="Also write a C header for @export functions (--emit-header PATH), with --emit cdylib/staticlib.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -467,6 +648,23 @@ class BloodBenchInputs(ToolParams):
     hw: bool = Field(default=False, description="Also print machine details (--hw).")
     compare: str = Field(default="", description="Compare against an earlier --save tag or path (--compare); exits 2 when it regresses.")
     save: str = Field(default="", description="Save this run under a tag or path for a later --compare (--save).")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (name, median/p95 ns, allocs per iter).")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodProfileInputs(ToolParams):
+    project: Optional[str] = Field(default=None, description="Directory holding package.blood. Defaults to the nearest project at/above the working directory.")
+    entry: str = Field(default="", description="Entry symbol such as hello.main (the program to profile).")
+    targets: list[str] = Field(default_factory=list, description="Extra targets or test names to profile.")
+    release: bool = Field(default=False, description="Profile an optimized build (--release).")
+    sample: bool = Field(default=False, description="Take a CPU sample (--sample).")
+    lines: bool = Field(default=False, description="Line-level attribution (--lines).")
+    callers: str = Field(default="", description="Only report callers matching this substring (--callers SUBSTR).")
+    alloc: bool = Field(default=False, description="Include allocation accounting (--alloc).")
+    limit: Optional[int] = Field(default=None, description="Show at most N findings (--limit N).")
+    runs: Optional[int] = Field(default=None, description="Run the program N times (--runs N).")
+    warmup: Optional[int] = Field(default=None, description="Warm-up runs before measuring (--warmup N).")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (verdict, runs, findings).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -489,8 +687,9 @@ class BloodToolchainInputs(ToolParams):
 
 @plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Check the Blood toolchain")
 def blood_status(ctx: ToolCall) -> dict[str, Any]:
-    """Check the Blood toolchain: where the blood executable is, its version, and whether clang
-    and lld-link are reachable for native builds. Run this first when a Blood command fails to start."""
+    """Check the Blood toolchain: where the blood executable is, its version, whether clang and
+    lld-link are reachable, and (on Windows) which Windows SDK and MSVC CRT libraries linking will
+    use. Run this first when a Blood command fails to start or a native link fails."""
     blood, error = _blood_for(ctx)
     if error:
         return error
@@ -501,6 +700,8 @@ def blood_status(ctx: ToolCall) -> dict[str, Any]:
         "version": (raw.get("stdout") or raw.get("stderr") or "").strip(),
         "clang": _which_tool("clang"),
         "lld_link": _which_tool("lld-link"),
+        "windows_sdk": _windows_sdk_version(),
+        "msvc_crt": _msvc_crt_lib(),
         "platform": sys.platform,
     }
 
@@ -553,7 +754,16 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
             argv.append(str(t))
     if args["filter"]:
         argv += ["-k", str(args["filter"])]
-    engine = args.get("engine") or _setting(ctx, "default_engine", "native") or "native"
+    explicit_engine = args.get("engine")
+    needs_vm = bool(str(args.get("fuzz") or "").strip()) or bool(args.get("trace"))
+    engine = explicit_engine or _setting(ctx, "default_engine", "native") or "native"
+    if needs_vm:
+        if explicit_engine == "native":
+            return _err(
+                "bad_argument",
+                "--fuzz / --trace require the VM engine: drop `engine` or pass engine=\"vm\".",
+            )
+        engine = "vm"
     if args.get("list_only"):
         # `--engine` cannot be combined with `--list`.
         argv.append("--list")
@@ -565,12 +775,49 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
         argv.append("--release")
     if args.get("all_reaching"):
         argv.append("--all-reaching")
+    if str(args.get("fuzz") or "").strip():
+        argv += ["--fuzz", str(args["fuzz"]).strip()]
+    if str(args.get("seeds") or "").strip():
+        argv += ["--seeds", str(args["seeds"]).strip()]
+    if str(args.get("replay") or "").strip():
+        argv += ["--replay", str(args["replay"]).strip()]
+    if args.get("trace"):
+        argv.append("--trace")
+    if args.get("fail_fast"):
+        argv.append("-x")
+    if args.get("show_output"):
+        argv.append("--show-output")
+    if args.get("slowest") is not None:
+        argv += ["--slowest", str(int(args["slowest"]))]
+    if args.get("exact"):
+        argv.append("--exact")
+    if args.get("as_json"):
+        argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
     out, out_clipped = _clip(raw.get("stdout", ""))
     err, err_clipped = _clip(raw.get("stderr", ""))
+    report = None
+    if args.get("as_json"):
+        parsed = _parse_json_text(raw.get("stdout", ""))
+        if parsed is not None:
+            report = parse_test_report(parsed)
     summary = parse_test_summary(raw.get("stdout", ""), raw.get("stderr", ""))
+    if summary is None and report is not None and "picked" in report["counts"]:
+        counts = report["counts"]
+        summary = {
+            "status": "ok" if counts.get("ok") else "fail",
+            "listed": int(counts.get("listed") or 0),
+            "picked": int(counts.get("picked") or 0),
+            "executed": int(counts.get("executed") or 0),
+            "passed": int(counts.get("passed") or 0),
+            "failed": int(counts.get("failed") or 0),
+            "skipped": int(counts.get("skipped") or 0),
+            "refused": int(counts.get("refused") or 0),
+        }
+        if counts.get("cached") is not None:
+            summary["cached"] = int(counts.get("cached") or 0)
     if summary is not None:
         passed = summary["failed"] == 0 and summary["picked"] > 0 and summary["refused"] < summary["picked"]
     else:
@@ -583,6 +830,8 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
+    if report is not None:
+        payload["report"] = report
     if summary is not None and summary["refused"] > 0:
         payload["hint"] = (
             f"{summary['refused']} test(s) refused by this engine: property tests (seed/Tape) and "
@@ -614,6 +863,8 @@ def blood_check(ctx: ToolCall, inputs: BloodCheckInputs) -> dict[str, Any]:
         argv.append("--fix")
         if args.get("dry_run"):
             argv.append("--dry-run")
+    if args.get("as_json"):
+        argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -627,6 +878,18 @@ def blood_check(ctx: ToolCall, inputs: BloodCheckInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
+    if args.get("as_json"):
+        parsed = _parse_json_text(raw.get("stdout", ""))
+        if parsed is not None:
+            if mode == "lint":
+                payload["report"] = parse_lint_report(parsed)
+            else:
+                payload["report"] = {
+                    "ok": parsed.get("ok"),
+                    "stage": parsed.get("stage"),
+                    "packages": parsed.get("packages"),
+                    "cold": parsed.get("cold"),
+                }
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload
@@ -655,6 +918,16 @@ def blood_build(ctx: ToolCall, inputs: BloodBuildInputs) -> dict[str, Any]:
         argv.append("--dev")
     if args.get("release"):
         argv.append("--release")
+    if args.get("opt") is not None:
+        argv += ["--opt", str(args["opt"])]
+    if args.get("lto") is not None:
+        argv += ["--lto", str(args["lto"])]
+    if args.get("sanitizer"):
+        argv.append("--" + str(args["sanitizer"]))
+    if args.get("symbols"):
+        argv.append("--symbols")
+    if str(args.get("emit_header") or "").strip():
+        argv += ["--emit-header", str(args["emit_header"]).strip()]
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -872,6 +1145,8 @@ def blood_bench(ctx: ToolCall, inputs: BloodBenchInputs) -> dict[str, Any]:
         argv += ["--compare", str(args["compare"]).strip()]
     if str(args.get("save") or "").strip():
         argv += ["--save", str(args["save"]).strip()]
+    if args.get("as_json"):
+        argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -884,11 +1159,79 @@ def blood_bench(ctx: ToolCall, inputs: BloodBenchInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
-    if "no benchmark functions found" in (out + err):
+    report = None
+    if args.get("as_json"):
+        parsed = _parse_json_text(raw.get("stdout", ""))
+        if parsed is not None:
+            report = parse_bench_report(parsed)
+            payload["report"] = report
+    no_bench = "no benchmark functions found" in (out + err) or (
+        report is not None and report.get("error") == "no_benchmarks"
+    )
+    if no_bench:
         payload["hint"] = (
             "no `bench_*` functions in this project: add one as "
             "`pub fn bench_<name>(mut b: std.perf.Bencher) -> u64 { ... while b.step() { ... } }`"
         )
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Profile a Blood program")
+def blood_profile(ctx: ToolCall, inputs: BloodProfileInputs) -> dict[str, Any]:
+    """Run `blood profile [ENTRY] [TARGET...]`: compile, run and diagnose a program (run
+    checksums, findings such as surviving trap/bounds calls, hot functions). With json=true the
+    result carries a trimmed structured `report` (verdict, runs, findings)."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    cwd, error = _resolve_cwd(args)
+    if error:
+        return error
+    argv = ["profile"]
+    entry = str(args.get("entry") or "").strip()
+    if entry:
+        argv.append(entry)
+    for target in args.get("targets") or []:
+        if str(target).strip():
+            argv.append(str(target).strip())
+    if args.get("release"):
+        argv.append("--release")
+    if args.get("sample"):
+        argv.append("--sample")
+    if args.get("lines"):
+        argv.append("--lines")
+    if str(args.get("callers") or "").strip():
+        argv += ["--callers", str(args["callers"]).strip()]
+    if args.get("alloc"):
+        argv.append("--alloc")
+    for key, flag in (("limit", "--limit"), ("runs", "--runs"), ("warmup", "--warmup")):
+        value = args.get(key)
+        if value is not None:
+            argv += [flag, str(int(value))]
+    if args.get("as_json"):
+        argv.append("--json")
+    raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "project": str(cwd),
+        "stdout": out,
+        "stderr": err,
+    }
+    if args.get("as_json"):
+        parsed = _parse_json_text(raw.get("stdout", ""))
+        if parsed is not None:
+            report = parse_profile_report(parsed)
+            payload["report"] = report
+            if report.get("failure"):
+                payload["ok"] = False
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload

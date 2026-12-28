@@ -4,7 +4,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
 [Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
-eleven typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
+twelve typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
 no network calls of the plugin's own.
 
 ```bash
@@ -16,15 +16,16 @@ hermes plugins enable bloodmes
 
 | Tool | What it does |
 |---|---|
-| `blood_status` | Finds the `blood` executable, reports its version and whether `clang` / `lld-link` are reachable |
+| `blood_status` | Finds the `blood` executable, reports its version, whether `clang` / `lld-link` are reachable, and (Windows) the Windows SDK version + MSVC `vcruntime.lib` |
 | `blood_new` | `blood new <path>` — creates a project (`--name`, `--lib`, `--workspace`) |
-| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts |
-| `blood_check` | `blood check` or `blood lint` (optional `--fix`, `--dry-run`) |
-| `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target …]` |
+| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts; `fuzz`, `seeds`, `replay`, `trace`, `fail_fast`, `show_output`, `slowest`, `exact`, `json` |
+| `blood_check` | `blood check` or `blood lint` (optional `--fix`, `--dry-run`, `json`) |
+| `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--opt 0-3\|s\|z] [--lto off\|thin\|full] [--asan/--tsan/--ubsan] [--symbols] [--emit-header PATH] [--target …]` |
 | `blood_run` | `blood run [ENTRY] [-- ARGS…]` |
 | `blood_inspect` | `blood show`, `blood map`, `blood guide` — signatures, docs, code maps, offline guides |
+| `blood_profile` | `blood profile` — runtime/compiler diagnosis of an entry (`--release`, `--sample`, `--lines`, `--callers`, `--alloc`, `--limit`, `--runs`, `--json`) |
 | `blood_pkg` | `blood pkg add\|remove\|update\|lock\|fetch\|why\|info` — dependencies (`--test`, `--caps`, `--allow-ffi`, `--dry-run`, `--offline`, Git `--tag/--branch/--rev`) |
-| `blood_bench` | `blood bench` — run the project's `bench_*` functions (`-k`, `--samples`, `--min-ms`, `--save`, `--compare`) |
+| `blood_bench` | `blood bench` — run the project's `bench_*` functions (`-k`, `--samples`, `--min-ms`, `--save`, `--compare`, `json`) |
 | `blood_update_check` | `blood update --check` — is a newer compiler out? (`state`: `current` \| `update_available` \| `error`; downloads nothing) |
 | `blood_toolchain` | `blood toolchain list\|use\|install\|default` — list compilers or write the `toolchain:` pin into the project |
 
@@ -70,14 +71,15 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
 - `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
-  Hermes checkout) — 12/12. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
+  Hermes checkout) — 14/14. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
   against a throwaway project: `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, a
   failing test reported as `failed=1`, `pkg add --dry-run --offline` (falls back to an online
   dry-run, or skips the probe, when the package mirror is not cached yet), `pkg why`,
   `toolchain list`, `bench` (empty project and a real `bench_*` function), plus unit tests for
   the argv each new tool builds, the `update --check` exit-code states, the mirror-offline hint,
-  and invalid arguments refused before the tool runs.
-- `hermes plugins doctor <dir> --ci` — `registrations: 11 tool(s), 0 hook(s)`.
+  the `--json` report parsers, and invalid arguments refused before the tool runs. New in 0.5.0:
+  live `bench --json`, `test --json`, `lint --json`, `profile --json`, and `fuzz` on a property test.
+- `hermes plugins doctor <dir> --ci` — `registrations: 12 tool(s), 0 hook(s)`.
 - `hermes plugins validate <dir> --require-sdk` — passed (SDK declarations match, security scan
   safe, declared tools match, no core overrides).
 - Every tool exercised from a live session via `hermes chat -q`.
