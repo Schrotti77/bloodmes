@@ -1,18 +1,24 @@
 """BLOODMES — drive the Blood language toolchain (blood-lang.org) from Hermes Agent.
 
-Seven tools over the local `blood` executable, declared with the Hermes Python SDK:
+Eleven tools over the local `blood` executable, declared with the Hermes Python SDK:
 
-  blood_status    where blood is, its version, and whether Clang / lld-link are reachable
-  blood_new       create a new Blood project (`blood new`)
-  blood_test      run `blood test`, return parsed pass/fail counts
-  blood_check     `blood check` or `blood lint` (with optional --fix)
-  blood_build     `blood build` an entry to an executable (or another emit kind)
-  blood_run       `blood run` an entry with arguments
-  blood_inspect   `blood show`, `blood map` and `blood guide` (signatures, docs, guides)
+  blood_status        where blood is, its version, and whether Clang / lld-link are reachable
+  blood_new           create a new Blood project (`blood new`)
+  blood_test          run `blood test`, return parsed pass/fail counts
+  blood_check         `blood check` or `blood lint` (with optional --fix)
+  blood_build         `blood build` an entry to an executable (or another emit kind)
+  blood_run           `blood run` an entry with arguments
+  blood_inspect       `blood show`, `blood map` and `blood guide` (signatures, docs, guides)
+  blood_pkg           `blood pkg add|remove|update|lock|fetch|why|info` (dependencies)
+  blood_bench         `blood bench` — run the project's `bench_*` functions
+  blood_update_check  `blood update --check` — is a newer compiler out?
+  blood_toolchain     `blood toolchain list|use|install|default` — list or pin compiler versions
 
 Every command runs as an argv list (no shell) in the resolved project directory, with the blood
 binary's own directory prepended to PATH so a freshly installed compiler works even when the host
-process inherited an older PATH. The plugin itself makes no network calls.
+process inherited an older PATH. The plugin's own code makes no network calls; `blood_update_check`,
+`blood_pkg` (add / update / lock / fetch) and `blood_toolchain install|default` ask the blood binary
+to reach the network, which is what those tools exist for. Pass offline=true to forbid it.
 
 Ships the official Blood skill (skills/blood/SKILL.md + references) as `bloodmes:blood`.
 """
@@ -264,14 +270,15 @@ def _resolve_cwd(args: dict[str, Any], require_project: bool = True) -> tuple[Pa
     return proj, None
 
 
-def _timeout(args: dict[str, Any], ctx: ToolCall) -> int:
+def _timeout(args: dict[str, Any], ctx: ToolCall, default: int | None = None) -> int:
     raw = args.get("timeout_seconds")
+    fallback = DEFAULT_TIMEOUT if default is None else default
     if raw is None:
-        raw = _setting(ctx, "timeout_seconds", DEFAULT_TIMEOUT)
+        raw = _setting(ctx, "timeout_seconds", fallback)
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        value = DEFAULT_TIMEOUT
+        value = fallback
     return max(1, min(value, MAX_TIMEOUT))
 
 
@@ -280,6 +287,29 @@ def _failure(raw: dict[str, Any]) -> dict[str, Any]:
     out, _ = _clip(raw.get("stdout", ""))
     err, _ = _clip(raw.get("stderr", ""))
     return _err(raw.get("error") or "failed", raw.get("message", ""), stdout=out, stderr=err)
+
+
+_VERSION_RE = re.compile(r"\bv?(\d+\.\d+\.\d+)\b")
+
+
+def parse_update_check(exit_code: int | None, stdout: str, stderr: str = "") -> dict[str, Any]:
+    """Interpret `blood update --check`: exit 0 = current, 1 = update available, anything else = error."""
+    text = (stdout or "") + ("\n" + stderr if stderr else "")
+    found = _VERSION_RE.search(text)
+    version = found.group(1) if found else ""
+    if exit_code == 0:
+        state = "current"
+    elif exit_code == 1:
+        state = "update_available"
+    else:
+        state = "error"
+    return {
+        "state": state,
+        "ok": state in ("current", "update_available"),
+        "update_available": state == "update_available",
+        "version": version,
+        "exit_code": exit_code,
+    }
 
 
 _TEST_LINE = re.compile(
@@ -401,6 +431,56 @@ class BloodInspectInputs(ToolParams):
     deps: bool = Field(default=False, description="map: include dependencies.")
     kind: str = Field(default="", description="map: restrict to fn, type, trait, impl or test.")
     project: Optional[str] = Field(default=None, description="Directory holding package.blood (show/map). Defaults to the nearest project at/above the working directory.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodPkgInputs(ToolParams):
+    project: Optional[str] = Field(default=None, description="Directory holding package.blood (or workspace.blood). Defaults to the nearest project at/above the working directory.")
+    action: Literal["add", "remove", "update", "lock", "fetch", "why", "info"] = Field(
+        description="add: add a dependency; remove: drop one; update: re-resolve (optional NAME); lock: write package.lock; fetch: download without editing; why: show why it is there; info: show what the lock says."
+    )
+    name: str = Field(
+        default="",
+        description="Package argument. add: a source (csv, github:owner/repo@v1.0.0, ../local-lib); remove/why/info: the dependency NAME; update: optional NAME. Required for add/remove/why/info.",
+    )
+    test: bool = Field(default=False, description="add/remove: act on test_deps instead of deps (--test).")
+    dep_name: str = Field(default="", description="add: override the dependency name (--name).")
+    path: str = Field(default="", description="add: subfolder inside a Git repository (--path).")
+    tag: str = Field(default="", description="add: Git tag of a github: source (--tag).")
+    branch: str = Field(default="", description="add: Git branch of a github: source (--branch).")
+    rev: str = Field(default="", description="add: Git commit (40-hex) of a github: source (--rev).")
+    caps: list[str] = Field(default_factory=list, description="add: capabilities the dep may use, e.g. [\"Fs\", \"Net\"] (--caps).")
+    allow_ffi: bool = Field(default=False, description="add: allow the dependency to declare FFI (--allow-ffi).")
+    allow_callbacks: list[str] = Field(default_factory=list, description="add: identifiers allowed as C callbacks (--allow-callback).")
+    dry_run: bool = Field(default=False, description="Print what would change without editing the manifest or fetching (--dry-run).")
+    offline: bool = Field(default=False, description="Refuse network access; only already-cached packages resolve (--offline).")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodBenchInputs(ToolParams):
+    project: Optional[str] = Field(default=None, description="Directory holding package.blood (or workspace.blood). Defaults to the nearest project at/above the working directory.")
+    targets: list[str] = Field(default_factory=list, description="Files, directories or benchmark names to run. Empty runs every `bench_*` function in the project.")
+    filter: str = Field(default="", description="Substring filter on benchmark names (-k).")
+    samples: Optional[int] = Field(default=None, description="Samples per benchmark (--samples).")
+    warmup_ms: Optional[int] = Field(default=None, description="Warm-up time in milliseconds (--warmup-ms).")
+    min_ms: Optional[int] = Field(default=None, description="Minimum measurement time in milliseconds (--min-ms).")
+    hw: bool = Field(default=False, description="Also print machine details (--hw).")
+    compare: str = Field(default="", description="Compare against an earlier --save tag or path (--compare); exits 2 when it regresses.")
+    save: str = Field(default="", description="Save this run under a tag or path for a later --compare (--save).")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodUpdateCheckInputs(ToolParams):
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodToolchainInputs(ToolParams):
+    project: Optional[str] = Field(default=None, description="use: directory holding package.blood / workspace.blood whose `toolchain:` pin is written. Defaults to the nearest project at/above the working directory.")
+    action: Literal["list", "use", "install", "default"] = Field(
+        default="list",
+        description="list: installed compilers; use: write the `toolchain:` pin into this project; install: download a version; default: point ~/.blood/bin/blood at one (not on Windows yet).",
+    )
+    version: str = Field(default="", description="Compiler version like 0.0.25 (no leading v). Required for use/install/default.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -689,6 +769,187 @@ def blood_inspect(ctx: ToolCall, inputs: BloodInspectInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Manage Blood package dependencies")
+def blood_pkg(ctx: ToolCall, inputs: BloodPkgInputs) -> dict[str, Any]:
+    """Run `blood pkg add|remove|update|lock|fetch|why|info` in a Blood project. `add` takes a
+    source (a Blood package name such as csv, github:owner/repo@v1.0.0, or a local ../lib path);
+    remove, why and info take the dependency NAME; update takes an optional NAME; lock and fetch
+    take none. After `add`, run `lock` to write package.lock. add / update / lock / fetch may ask
+    the blood binary to download packages — pass offline=true (or dry_run=true) to forbid that."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    action = args["action"]
+    name = str(args.get("name") or "").strip()
+    if action in ("add", "remove", "why", "info") and not name:
+        return _err("missing_argument", f"blood pkg {action} needs a package name in `name`")
+    cwd, error = _resolve_cwd(args)
+    if error:
+        return error
+    argv = ["pkg", action]
+    if name:
+        argv.append(name)
+    if args.get("test"):
+        argv.append("--test")
+    if str(args.get("dep_name") or "").strip():
+        argv += ["--name", str(args["dep_name"]).strip()]
+    if str(args.get("path") or "").strip():
+        argv += ["--path", str(args["path"]).strip()]
+    for flag in ("tag", "branch", "rev"):
+        value = str(args.get(flag) or "").strip()
+        if value:
+            argv += ["--" + flag, value]
+    for cap in args.get("caps") or []:
+        cap_text = str(cap).strip()
+        if cap_text:
+            argv += ["--caps", cap_text]
+    if args.get("allow_ffi"):
+        argv.append("--allow-ffi")
+    for callback in args.get("allow_callbacks") or []:
+        cb_text = str(callback).strip()
+        if cb_text:
+            argv += ["--allow-callback", cb_text]
+    if args.get("dry_run"):
+        argv.append("--dry-run")
+    if args.get("offline"):
+        argv.append("--offline")
+    raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "action": action,
+        "project": str(cwd),
+        "stdout": out,
+        "stderr": err,
+    }
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Benchmark Blood functions")
+def blood_bench(ctx: ToolCall, inputs: BloodBenchInputs) -> dict[str, Any]:
+    """Run `blood bench`: benchmarks every public `bench_*` function (`fn bench_x(mut b:
+    std.perf.Bencher) -> u64`) in the project, or only the targets given, and returns the table
+    (median / p95 ns per iteration, peak RSS). `save` a tag, then `compare` against it to see
+    whether a change regressed (exit code 2 when instructions, allocations or copies rise)."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    cwd, error = _resolve_cwd(args)
+    if error:
+        return error
+    argv = ["bench"]
+    for target in args.get("targets") or []:
+        if str(target).strip():
+            argv.append(str(target).strip())
+    if str(args.get("filter") or "").strip():
+        argv += ["-k", str(args["filter"]).strip()]
+    for key, flag in (("samples", "--samples"), ("warmup_ms", "--warmup-ms"), ("min_ms", "--min-ms")):
+        value = args.get(key)
+        if value is not None:
+            argv += [flag, str(int(value))]
+    if args.get("hw"):
+        argv.append("--hw")
+    if str(args.get("compare") or "").strip():
+        argv += ["--compare", str(args["compare"]).strip()]
+    if str(args.get("save") or "").strip():
+        argv += ["--save", str(args["save"]).strip()]
+    raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "project": str(cwd),
+        "stdout": out,
+        "stderr": err,
+    }
+    if "no benchmark functions found" in (out + err):
+        payload["hint"] = (
+            "no `bench_*` functions in this project: add one as "
+            "`pub fn bench_<name>(mut b: std.perf.Bencher) -> u64 { ... while b.step() { ... } }`"
+        )
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Check for a newer Blood compiler")
+def blood_update_check(ctx: ToolCall, inputs: BloodUpdateCheckInputs) -> dict[str, Any]:
+    """Run `blood update --check`: ask the release endpoint whether a newer compiler exists and
+    report state current | update_available | error (exit 0, 1, 2). It downloads nothing. This is
+    the one tool whose whole job is a network request by the blood binary (User-Agent +
+    If-None-Match); set BLOOD_OFFLINE=1 in the environment to forbid it, which turns the answer
+    into state=error. Never installs an update."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    raw = run_blood(blood, ["update", "--check"], None, _timeout(inputs.model_dump(), ctx, default=60))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = parse_update_check(raw.get("exit_code"), out, err)
+    payload["stdout"] = out
+    payload["stderr"] = err
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="List or pin Blood compiler versions")
+def blood_toolchain(ctx: ToolCall, inputs: BloodToolchainInputs) -> dict[str, Any]:
+    """Run `blood toolchain`: list installed compilers (local), or `use X.Y.Z` to write the
+    `toolchain:` pin into this project's workspace.blood / package.blood, `install X.Y.Z` to
+    download a version, `default X.Y.Z` to point ~/.blood/bin/blood at it. `install` and `default`
+    download compilers and are not supported on Windows yet; `use` refuses to download without a
+    terminal, so under this plugin it only pins a version that is already installed."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    action = args["action"]
+    version = str(args.get("version") or "").strip()
+    if action != "list" and not version:
+        return _err("missing_argument", f"blood toolchain {action} needs `version`, e.g. 0.0.25")
+    if action == "use":
+        cwd, error = _resolve_cwd(args)
+        if error:
+            return error
+    else:
+        cwd = None
+    argv = ["toolchain", action]
+    if version:
+        argv.append(version)
+    raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "action": action,
+        "version": version,
+        "stdout": out,
+        "stderr": err,
+    }
+    if action == "use":
+        payload["project"] = str(cwd)
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload

@@ -1,25 +1,34 @@
 name: bloodmes
 label: BLOODMES
 kind: standalone
-version: 0.3.1
+version: 0.4.0
 author: YAN-XBT
 homepage: https://github.com/YAN-XBT/bloodmes
 description: >
   BLOODMES — drive the Blood language compiler (blood-lang.org) from Hermes: create projects, run
   `blood test` (parsed pass/fail counts), `blood check` / `blood lint`, `blood build`, `blood run`,
-  and read signatures, code maps and offline guides with `blood show` / `blood map` / `blood guide`.
+  read signatures, code maps and offline guides (`blood show` / `blood map` / `blood guide`),
+  manage dependencies (`blood pkg`), benchmark (`blood bench`), check for a newer compiler
+  (`blood update --check`) and list or pin compiler versions (`blood toolchain`).
   Resolves the blood executable even when the process PATH predates the install, runs every command
   as an argv list (no shell) in the project directory, and ships the official Blood skill.
-  Requires a local Blood install; the plugin itself makes no network calls.
+  Requires a local Blood install. The plugin's own code makes no network calls; blood_pkg
+  (add/update/lock/fetch), blood_update_check and blood_toolchain (install/default) ask the blood
+  binary to reach the network — that is what those tools are for, and offline=true forbids it
+  where blood supports it.
 requires_hermes: ">=1.1.0"
 provides_tools:
+  - blood_bench
   - blood_build
   - blood_check
   - blood_inspect
   - blood_new
+  - blood_pkg
   - blood_run
   - blood_status
   - blood_test
+  - blood_toolchain
+  - blood_update_check
 provides_hooks: []
 config_schema:
   blood_path:

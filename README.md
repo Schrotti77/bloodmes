@@ -4,7 +4,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
 [Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
-seven typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
+eleven typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
 no network calls of the plugin's own.
 
 ```bash
@@ -23,6 +23,10 @@ hermes plugins enable bloodmes
 | `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target …]` |
 | `blood_run` | `blood run [ENTRY] [-- ARGS…]` |
 | `blood_inspect` | `blood show`, `blood map`, `blood guide` — signatures, docs, code maps, offline guides |
+| `blood_pkg` | `blood pkg add\|remove\|update\|lock\|fetch\|why\|info` — dependencies (`--test`, `--caps`, `--allow-ffi`, `--dry-run`, `--offline`, Git `--tag/--branch/--rev`) |
+| `blood_bench` | `blood bench` — run the project's `bench_*` functions (`-k`, `--samples`, `--min-ms`, `--save`, `--compare`) |
+| `blood_update_check` | `blood update --check` — is a newer compiler out? (`state`: `current` \| `update_available` \| `error`; downloads nothing) |
+| `blood_toolchain` | `blood toolchain list\|use\|install\|default` — list compilers or write the `toolchain:` pin into the project |
 
 It also ships Blood's official agent skill (registered as `bloodmes:blood`).
 
@@ -36,6 +40,10 @@ It also ships Blood's official agent skill (registered as `bloodmes:blood`).
   `engine: "vm"`; host-effect tests such as `dbg`, `MemFs`, `Stdio` need `engine: "native"`).
 - **Safe execution** — argv lists only (`shell=False`), per-call timeout, output clipping, runs in
   the resolved project directory (nearest `package.blood`/`workspace.blood`).
+- **Network is opt-in by design** — the plugin's own code never opens a socket. `blood_pkg`
+  (add / update / lock / fetch), `blood_update_check` and `blood_toolchain` (install / default)
+  ask the `blood` binary to reach the network because that is what those tools exist for;
+  `blood_pkg` takes `offline: true` / `dry_run: true` to forbid it, and every other tool is local.
 
 ## Settings (`plugins.entries.bloodmes.settings`)
 
@@ -62,10 +70,13 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
 - `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
-  Hermes checkout) — 8/8. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
+  Hermes checkout) — 11/11. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
   against a throwaway project: `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, a
-  failing test reported as `failed=1`, and invalid arguments refused before the tool runs.
-- `hermes plugins doctor <dir> --ci` — `registrations: 7 tool(s), 0 hook(s)`.
+  failing test reported as `failed=1`, `pkg add --dry-run --offline`, `pkg why`, `toolchain list`,
+  `bench` (empty project and a real `bench_*` function), plus unit tests for the argv each new
+  tool builds, the `update --check` exit-code states, and invalid arguments refused before the
+  tool runs.
+- `hermes plugins doctor <dir> --ci` — `registrations: 11 tool(s), 0 hook(s)`.
 - `hermes plugins validate <dir> --require-sdk` — passed (SDK declarations match, security scan
   safe, declared tools match, no core overrides).
 - Every tool exercised from a live session via `hermes chat -q`.
@@ -90,15 +101,17 @@ when no `blood` is found; without `hermes_sdk` the suite prints SKIP and exits 0
 - Reads: the plugin's bundled skill files; on Windows the `HKCU\Environment\Path` value to locate a
   fresh install.
 - Writes: nothing of its own beyond the user's own Blood commands (`blood new`, `blood build -o`,
-  `blood lint --fix` write where Blood writes).
-- No network requests, no credentials, no telemetry.
+  `blood lint --fix`, `blood pkg add/remove`, `blood toolchain use` write where Blood writes).
+- Network: none in the plugin's own code. `blood_update_check` runs `blood update --check` (one
+  request to the release endpoint, nothing downloaded); `blood_pkg` and `blood_toolchain` pass
+  `--offline` / `offline: true` through to blood when you ask for it. No credentials, no telemetry.
 
 ## Layout
 
 ```
 plugin.yaml        manifest (tools, settings)
 docs/banner.jpg    1200x600 catalog banner
-__init__.py        hermes_sdk.Plugin with seven @plugin.tool declarations + plugin.skill("blood", ...)
+__init__.py        hermes_sdk.Plugin with eleven @plugin.tool declarations + plugin.skill("blood", ...)
 skills/blood/      bundled official Blood skill (MIT, from anomalyco/blood)
 tests/test_blood.py
 ```

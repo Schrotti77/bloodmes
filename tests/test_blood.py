@@ -102,7 +102,7 @@ def test_manifest_matches_declarations():
     names = [tool.name for tool in blood.plugin.tools]
     declared = _manifest_tools()
     assert set(names) == set(declared), f"manifest {declared} vs plugin {names}"
-    assert len(names) == len(declared) == 7
+    assert len(names) == len(declared) == 11
     for tool in blood.plugin.tools:
         assert tool.toolset == "blood", f"{tool.name} has toolset {tool.toolset!r}"
         assert tool.emoji == "🩸"
@@ -113,7 +113,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.3.1" in text
+    assert "version: 0.4.0" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -161,6 +161,16 @@ def test_status_reports_version():
         assert r["clang"] and r["lld_link"], r
 
 
+def test_parse_update_check():
+    cur = blood.parse_update_check(0, "blood 0.0.25 is up to date\n")
+    assert cur["state"] == "current" and cur["ok"] is True and cur["version"] == "0.0.25"
+    assert cur["update_available"] is False
+    new = blood.parse_update_check(1, "blood 0.0.26 is available (you have 0.0.25)\n")
+    assert new["state"] == "update_available" and new["ok"] is True and new["update_available"] is True
+    err = blood.parse_update_check(2, "", "blood: cannot check for updates while offline")
+    assert err["state"] == "error" and err["ok"] is False and err["update_available"] is False
+
+
 def test_error_paths():
     with _host() as host:
         r = _call(host, "blood_test", {"project": "C:/definitely/not/here"})
@@ -168,6 +178,12 @@ def test_error_paths():
         r = _call(host, "blood_check", {"project": str(_PKG_DIR)})  # no package.blood here
         if r.get("error") != "blood_not_found":
             assert r["ok"] is False and r["error"] == "no_manifest"
+        r = _call(host, "blood_pkg", {"action": "why"})
+        if r.get("error") != "blood_not_found":
+            assert r["ok"] is False and r["error"] == "missing_argument", r
+        r = _call(host, "blood_toolchain", {"action": "install"})
+        if r.get("error") != "blood_not_found":
+            assert r["ok"] is False and r["error"] == "missing_argument", r
         # Invalid model arguments are refused before the tool runs.
         raised = False
         try:
@@ -190,6 +206,9 @@ def test_integration_project():
             assert r["ok"] is True, r
             assert (proj / "package.blood").is_file()
             assert "main.blood" in r["files"]
+
+            r = _call(host, "blood_bench", {"project": str(proj)})
+            assert r["ok"] is False and "hint" in r, r  # a fresh project has no bench_* functions
 
             r = _call(host, "blood_test", {"project": str(proj)})
             assert r["ok"] is True, r
@@ -222,8 +241,110 @@ def test_integration_project():
             )
             r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"]})
             assert r["ok"] is False and r["summary"]["failed"] == 1, r
+            (proj / "probe_tests.blood").unlink()
+
+            # Dependencies: a dry-run add resolves offline and edits nothing; why on a dep that is
+            # not in package.lock reports ok=False with blood's own message.
+            before = (proj / "package.blood").read_text(encoding="utf-8")
+            r = _call(host, "blood_pkg", {"project": str(proj), "action": "add", "name": "csv",
+                                          "dry_run": True, "offline": True})
+            assert r["ok"] is True and "csv" in r["stdout"], r
+            assert (proj / "package.blood").read_text(encoding="utf-8") == before
+            r = _call(host, "blood_pkg", {"project": str(proj), "action": "why", "name": "csv"})
+            assert r["ok"] is False and "csv" in (r["stdout"] + r["stderr"]), r
+
+            r = _call(host, "blood_toolchain", {"action": "list"})
+            assert r["ok"] is True, r
+
+            # Benchmarks: add a bench_* function and run it through the tool.
+            (proj / "bench.blood").write_text(
+                'namespace hello\n\n'
+                'pub fn bench_inc(mut b: std.perf.Bencher) -> u64 {\n'
+                '    let acc: u64 = 0\n'
+                '    while b.step() {\n'
+                '        acc = acc.wrapping_add(1)\n'
+                '    }\n'
+                '    acc\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            r = _call(host, "blood_bench", {"project": str(proj), "filter": "inc",
+                                            "samples": 2, "min_ms": 10})
+            assert r["ok"] is True and "bench_inc" in r["stdout"], r
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_argv_shapes():
+    """New tools build the exact argv a typed call should produce (no real blood run)."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    base = Path(tempfile.mkdtemp(prefix="blood_plugin_argv_"))
+    try:
+        (base / "package.blood").write_text('Package {\n    name: "probe"\n}\n', encoding="utf-8")
+        real = blood.run_blood
+        calls: list[list[str]] = []
+
+        def fake(binary, args, cwd, timeout):
+            calls.append(list(args))
+            return {"ok": True, "exit_code": 0, "stdout": "", "stderr": "", "timeout": False}
+
+        blood.run_blood = fake
+        try:
+            with _host() as host:
+                _call(host, "blood_pkg", {
+                    "project": str(base), "action": "add", "name": "github:owner/repo",
+                    "tag": "v1.0.0", "test": True, "caps": ["Fs", "Net"], "allow_ffi": True,
+                    "allow_callbacks": ["cb"], "dep_name": "x", "dry_run": True, "offline": True,
+                })
+                _call(host, "blood_pkg", {"project": str(base), "action": "lock"})
+                _call(host, "blood_toolchain", {"action": "list"})
+                _call(host, "blood_toolchain", {"action": "use", "version": "0.0.25", "project": str(base)})
+                _call(host, "blood_bench", {"project": str(base), "filter": "inc", "samples": 4,
+                                            "warmup_ms": 5, "min_ms": 10, "hw": True,
+                                            "compare": "base", "save": "run2"})
+                upd = _call(host, "blood_update_check")
+        finally:
+            blood.run_blood = real
+
+        add = calls[0]
+        assert add[:3] == ["pkg", "add", "github:owner/repo"], add
+        assert "--test" in add and "--name" in add and "x" in add
+        assert "--tag" in add and "v1.0.0" in add
+        assert add.count("--caps") == 2 and "Fs" in add and "Net" in add
+        assert "--allow-ffi" in add and "--allow-callback" in add and "cb" in add
+        assert "--dry-run" in add and "--offline" in add
+        assert calls[1] == ["pkg", "lock"]
+        assert calls[2] == ["toolchain", "list"]
+        assert calls[3] == ["toolchain", "use", "0.0.25"]
+        bench = calls[4]
+        assert bench[0] == "bench" and bench[bench.index("-k") + 1] == "inc"
+        for flag in ("--samples", "--warmup-ms", "--min-ms", "--hw", "--compare", "--save"):
+            assert flag in bench, (flag, bench)
+        assert calls[5] == ["update", "--check"]
+        assert upd["state"] == "current" and upd["ok"] is True
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_update_check_states():
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    real = blood.run_blood
+    replies = [
+        {"ok": True, "exit_code": 1, "stdout": "blood 0.0.26 is available\n", "stderr": "", "timeout": False},
+        {"ok": True, "exit_code": 2, "stdout": "", "stderr": "offline", "timeout": False},
+    ]
+    try:
+        for reply, state, ok in zip(replies, ("update_available", "error"), (True, False)):
+            blood.run_blood = lambda binary, args, cwd, timeout, r=reply: dict(r)
+            with _host() as host:
+                r = _call(host, "blood_update_check")
+            assert r["state"] == state and r["ok"] is ok, r
+    finally:
+        blood.run_blood = real
 
 
 def _main() -> int:

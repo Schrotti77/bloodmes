@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.3.1
+## 0.4.0
+
+- Four new tools (7 -> 11):
+  - `blood_pkg` — `blood pkg add|remove|update|lock|fetch|why|info` with `name`, `test`,
+    `dep_name` (`--name`), `path`, `tag` / `branch` / `rev`, `caps`, `allow_ffi`,
+    `allow_callbacks`, `dry_run`, `offline`. `name` is required for add/remove/why/info and is
+    refused early with `missing_argument`.
+  - `blood_bench` — `blood bench` with `targets`, `filter` (`-k`), `samples`, `warmup_ms`,
+    `min_ms`, `hw`, `compare`, `save`; returns the table, and adds a `hint` when the project has
+    no `bench_*` functions.
+  - `blood_update_check` — `blood update --check`: returns `state` `current` | `update_available`
+    | `error` (exit 0 / 1 / 2), `update_available`, `version` and `ok` (true for 0 and 1). Never
+    downloads anything; default timeout 60 s.
+  - `blood_toolchain` — `blood toolchain list|use|install|default`; `version` required for the
+    three non-list actions; `use` resolves the project manifest it writes the pin into.
+- Honest network note in the manifest, docstring and README: the plugin's own code makes no
+  network calls, but `blood_pkg` (add/update/lock/fetch), `blood_update_check` and
+  `blood_toolchain` (install/default) ask the blood binary to use the network — that is what
+  those tools exist for; `offline=true` forbids it where blood supports it.
+- `_timeout(args, ctx, default=...)` — a per-tool default timeout.
+- Tests 8 -> 11: `parse_update_check`, argv-shape checks for the four new tools (stubbed
+  `run_blood`), the update-check states, and live `pkg add --dry-run --offline`, `pkg why`,
+  `toolchain list`, `bench` (empty project and a real `bench_*`) in the integration project.
+
+## 0.3.0
 
 - Add `docs/banner.jpg` (1200x600) and show it at the top of the README; the catalog entry pins it as
   its card image.
