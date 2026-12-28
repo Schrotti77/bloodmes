@@ -1,16 +1,19 @@
 """BLOODMES — drive the Blood language toolchain (blood-lang.org) from Hermes Agent.
 
-Eleven tools over the local `blood` executable, declared with the Hermes Python SDK:
+Fourteen tools over the local `blood` executable, declared with the Hermes Python SDK:
 
-  blood_status        where blood is, its version, and whether Clang / lld-link are reachable
-  blood_new           create a new Blood project (`blood new`)
-  blood_test          run `blood test`, return parsed pass/fail counts
-  blood_check         `blood check` or `blood lint` (with optional --fix)
-  blood_build         `blood build` an entry to an executable (or another emit kind)
+  blood_status        where blood is, its version, Clang / lld-link, Windows SDK and MSVC CRT
+  blood_new           create a new Blood project (`blood new`, --lib, --workspace)
+  blood_test          run `blood test`; parsed counts, fuzz/seeds/replay/trace, JSON report
+  blood_check         `blood check` or `blood lint` (--fix, --dry-run, --dead, JSON report)
+  blood_build         `blood build` an entry (emit kinds, opt/lto/sanitizer/pgo, headers)
   blood_run           `blood run` an entry with arguments
-  blood_inspect       `blood show`, `blood map` and `blood guide` (signatures, docs, guides)
+  blood_inspect       `blood show`, `blood map` and `blood guide` (text or JSON report)
   blood_pkg           `blood pkg add|remove|update|lock|fetch|why|info` (dependencies)
-  blood_bench         `blood bench` — run the project's `bench_*` functions
+  blood_bench         `blood bench` — run the project's `bench_*` functions (table or JSON)
+  blood_profile       `blood profile` — runtime/compiler diagnosis of an entry (runs, findings)
+  blood_rewrite       `blood rewrite` — list passes, preview or apply version-upgrade rewrites
+  blood_cache         `blood cache prune` — report or delete compiler cache entries
   blood_update_check  `blood update --check` — is a newer compiler out?
   blood_toolchain     `blood toolchain list|use|install|default` — list or pin compiler versions
 
@@ -385,6 +388,41 @@ def _parse_json_text(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _parse_json_value(text: str) -> Any:
+    """Parse a JSON body that may be an object or an array (whole text or its last line)."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    try:
+        return json.loads(t)
+    except Exception:
+        pass
+    for line in reversed(t.splitlines()):
+        line = line.strip()
+        if line[:1] in ("{", "[") and line[-1:] in ("}", "]"):
+            try:
+                return json.loads(line)
+            except Exception:
+                continue
+    return None
+
+
+_CACHE_RE = re.compile(r"(?:would remove|removed) (\d+) entries?, freeing ([\d.]+\s*[A-Za-z]*)", re.I)
+
+
+def parse_cache_prune(stdout: str, stderr: str = "") -> dict[str, Any]:
+    """Pick counts out of `blood cache prune` (dry-run or not): entries, freed, remaining."""
+    text = (stdout or "") + "\n" + (stderr or "")
+    m = _CACHE_RE.search(text)
+    if not m:
+        return {}
+    result: dict[str, Any] = {"entries": int(m.group(1)), "freed": m.group(2).strip()}
+    rm = re.search(r"([\d.]+\s*[KMGTP]?i?B) remaining", text)
+    if rm:
+        result["remaining"] = rm.group(1)
+    return result
+
+
 def parse_test_report(parsed: dict[str, Any]) -> dict[str, Any]:
     """Trim `blood test --json` to counts, per-test rows and refusals."""
     choices = parsed.get("choices") or []
@@ -557,6 +595,16 @@ class BloodTestInputs(ToolParams):
     slowest: Optional[int] = Field(default=None, description="Also list the N slowest tests (--slowest N).")
     exact: bool = Field(default=False, description="Match -k filters exactly instead of by substring (--exact).")
     as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (counts, per-test rows, refusals).")
+    tag: list[str] = Field(default_factory=list, description="Run only tests tagged TAG (--tag TAG; repeatable).")
+    skip_tag: list[str] = Field(default_factory=list, description="Skip tests tagged TAG (--skip-tag TAG; repeatable).")
+    trials: Optional[int] = Field(default=None, description="Property-test trials per seed (--trials N).")
+    timeout: str = Field(default="", description='Per-test timeout, "SEC" or "TEST=SEC" (--timeout).')
+    update: bool = Field(default=False, description="Accept new snapshot results (--update).")
+    last: bool = Field(default=False, description="Run the tests selected last time (--last).")
+    failed: bool = Field(default=False, description="Run only the tests that failed last time (--failed).")
+    guard: Optional[Literal["on", "underflow"]] = Field(default=None, description="Enable the runtime guard, optionally for underflow only (--guard / --guard=underflow).")
+    sanitizer: Optional[Literal["asan", "tsan", "ubsan"]] = Field(default=None, description="Build test binaries with a sanitizer (--asan / --tsan / --ubsan).")
+    dev: bool = Field(default=False, description="Unoptimized test build (--dev; the default).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -567,6 +615,8 @@ class BloodCheckInputs(ToolParams):
     fix: bool = Field(default=False, description="lint only: apply fixes (--fix).")
     dry_run: bool = Field(default=False, description="lint --fix only: show what would change (--dry-run).")
     as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (lint: counts + findings; check: verdict + packages).")
+    dead: bool = Field(default=False, description="lint only: also report public definitions no production code reaches (--dead).")
+    entry: list[str] = Field(default_factory=list, description="lint --dead only: entry symbols to reach from instead of the defaults (--entry NAME; repeatable).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -583,6 +633,8 @@ class BloodBuildInputs(ToolParams):
     sanitizer: Optional[Literal["asan", "tsan", "ubsan"]] = Field(default=None, description="Build with a sanitizer (--asan / --tsan / --ubsan).")
     symbols: bool = Field(default=False, description="Keep symbols in the build (--symbols).")
     emit_header: str = Field(default="", description="Also write a C header for @export functions (--emit-header PATH), with --emit cdylib/staticlib.")
+    pgo: str = Field(default="", description='Profile-guided optimization: "off", "generate" / "generate=DIR", or "use=PATH" (--pgo).')
+    rt_prefix: str = Field(default="", description="Prefix for the embedded runtime symbols (--rt-prefix NAME), for a dylib host that ships its own Blood runtime.")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -592,6 +644,7 @@ class BloodRunInputs(ToolParams):
     args: list[str] = Field(default_factory=list, description="Arguments passed to the program after --.")
     release: bool = Field(default=False, description="Optimized build (--release).")
     symbols: bool = Field(default=False, description="Include symbols (--symbols).")
+    dev: bool = Field(default=False, description="Unoptimized build (--dev).")
     target: str = Field(default="", description="Target triple (--target).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
@@ -612,6 +665,7 @@ class BloodInspectInputs(ToolParams):
     deps: bool = Field(default=False, description="map: include dependencies.")
     kind: str = Field(default="", description="map: restrict to fn, type, trait, impl or test.")
     project: Optional[str] = Field(default=None, description="Directory holding package.blood (show/map). Defaults to the nearest project at/above the working directory.")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (show: name/hash/text; map: rows; guide: topic/text).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -664,7 +718,42 @@ class BloodProfileInputs(ToolParams):
     limit: Optional[int] = Field(default=None, description="Show at most N findings (--limit N).")
     runs: Optional[int] = Field(default=None, description="Run the program N times (--runs N).")
     warmup: Optional[int] = Field(default=None, description="Warm-up runs before measuring (--warmup N).")
+    save: str = Field(default="", description="Save this run's numbers under a tag or path (--save TAG|PATH).")
+    compare: str = Field(default="", description="Compare against a saved run and report the deltas (--compare TAG|PATH).")
+    against: str = Field(default="", description="Run a baseline command with identical arguments and compare (--against CMD).")
+    fn: str = Field(default="", description="Restrict findings to functions whose name contains this substring (--fn SUBSTR).")
+    threads: str = Field(default="", description='Thread list to test, e.g. "1,2,4" (--threads LIST).')
+    prove: bool = Field(default=False, description="Try to prove bounds checks away instead of timing them (--prove).")
+    heap_live: bool = Field(default=False, description="Report peak live heap bytes (--heap-live).")
+    no_checksum: bool = Field(default=False, description="Skip the run checksum (--no-checksum).")
+    allow_exit: str = Field(default="", description="Comma-separated exit codes the program may return (--allow-exit CODES).")
+    bytes_count: Optional[int] = Field(default=None, alias="bytes", description="Input size in bytes passed to the program (--bytes N).")
+    target: str = Field(default="", description="Target triple to profile (--target TRIPLE).")
+    args: list[str] = Field(default_factory=list, description="Arguments passed to the program after --.")
     as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a trimmed structured `report` (verdict, runs, findings).")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodRewriteInputs(ToolParams):
+    project: Optional[str] = Field(default=None, description="Directory holding package.blood / workspace.blood. Defaults to the nearest project at/above the working directory.")
+    action: Literal["list", "preview", "apply"] = Field(
+        default="preview",
+        description="list: built-in passes; preview: show the diff without editing (the default); apply: write the changes (--apply).",
+    )
+    to_version: str = Field(default="", description="Target version to rewrite to (--to X.Y.Z), e.g. 0.0.25.")
+    from_version: str = Field(default="", description="Version the code is written in (--from X.Y.Z); default: the compiler's own.")
+    pass_name: str = Field(default="", description='Run one built-in pass by name (--pass NAME); see action="list".')
+    rules: str = Field(default="", description="Path to a RULES.blood rewrite script (used instead of to_version / pass_name).")
+    allow_dirty: bool = Field(default=False, description="Rewrite even when the git worktree has uncommitted changes (--allow-dirty).")
+    dirs: list[str] = Field(default_factory=list, description="Directories to rewrite (--in DIR); empty means the project.")
+    timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
+
+
+class BloodCacheInputs(ToolParams):
+    action: Literal["prune"] = Field(default="prune", description="prune: delete compiler cache entries; use dry_run=true to only report the size.")
+    max_gb: Optional[int] = Field(default=None, description="Keep the cache at or under this many gigabytes (--max-gb N).")
+    dry_run: bool = Field(default=False, description="Report what would be removed without deleting anything (--dry-run).")
+    as_json: bool = Field(default=False, alias="json", description="Ask blood for --json and return a structured `report` (entries removed, freed / remaining bytes, cap).")
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -791,6 +880,28 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
         argv += ["--slowest", str(int(args["slowest"]))]
     if args.get("exact"):
         argv.append("--exact")
+    for tag in args.get("tag") or []:
+        if str(tag).strip():
+            argv += ["--tag", str(tag).strip()]
+    for tag in args.get("skip_tag") or []:
+        if str(tag).strip():
+            argv += ["--skip-tag", str(tag).strip()]
+    if args.get("trials") is not None:
+        argv += ["--trials", str(int(args["trials"]))]
+    if str(args.get("timeout") or "").strip():
+        argv += ["--timeout", str(args["timeout"]).strip()]
+    if args.get("update"):
+        argv.append("--update")
+    if args.get("last"):
+        argv.append("--last")
+    if args.get("failed"):
+        argv.append("--failed")
+    if args.get("guard"):
+        argv.append("--guard" if args["guard"] == "on" else "--guard=underflow")
+    if args.get("sanitizer"):
+        argv.append("--" + str(args["sanitizer"]))
+    if args.get("dev"):
+        argv.append("--dev")
     if args.get("as_json"):
         argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
@@ -863,6 +974,11 @@ def blood_check(ctx: ToolCall, inputs: BloodCheckInputs) -> dict[str, Any]:
         argv.append("--fix")
         if args.get("dry_run"):
             argv.append("--dry-run")
+    if mode == "lint" and args.get("dead"):
+        argv.append("--dead")
+        for entry in args.get("entry") or []:
+            if str(entry).strip():
+                argv += ["--entry", str(entry).strip()]
     if args.get("as_json"):
         argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
@@ -928,6 +1044,10 @@ def blood_build(ctx: ToolCall, inputs: BloodBuildInputs) -> dict[str, Any]:
         argv.append("--symbols")
     if str(args.get("emit_header") or "").strip():
         argv += ["--emit-header", str(args["emit_header"]).strip()]
+    if str(args.get("pgo") or "").strip():
+        argv += ["--pgo", str(args["pgo"]).strip()]
+    if str(args.get("rt_prefix") or "").strip():
+        argv += ["--rt-prefix", str(args["rt_prefix"]).strip()]
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -966,6 +1086,8 @@ def blood_run(ctx: ToolCall, inputs: BloodRunInputs) -> dict[str, Any]:
         argv.append(str(args["entry"]))
     if args.get("release"):
         argv.append("--release")
+    if args.get("dev"):
+        argv.append("--dev")
     if args.get("symbols"):
         argv.append("--symbols")
     if args.get("target"):
@@ -1002,17 +1124,24 @@ def blood_inspect(ctx: ToolCall, inputs: BloodInspectInputs) -> dict[str, Any]:
     action = args["action"]
     if action == "guide":
         topic = str(args.get("topic") or "list")
-        raw = run_blood(blood, ["guide", topic], Path.cwd(), _timeout(args, ctx))
+        argv = ["guide", topic] + (["--json"] if args.get("as_json") else [])
+        raw = run_blood(blood, argv, Path.cwd(), _timeout(args, ctx))
         if not raw.get("ok", False):
             return _failure(raw)
         out, out_clipped = _clip(raw.get("stdout", ""), 16000)
-        return {
+        payload: dict[str, Any] = {
             "ok": raw["exit_code"] == 0,
             "exit_code": raw["exit_code"],
             "topic": topic,
             "stdout": out,
             "truncated": out_clipped,
         }
+        if args.get("as_json"):
+            parsed = _parse_json_text(raw.get("stdout", ""))
+            if parsed is not None:
+                text, _ = _clip(str(parsed.get("text") or ""), 12000)
+                payload["report"] = {"topic": parsed.get("topic") or topic, "text": text}
+        return payload
     cwd, error = _resolve_cwd(args)
     if error:
         return error
@@ -1030,6 +1159,8 @@ def blood_inspect(ctx: ToolCall, inputs: BloodInspectInputs) -> dict[str, Any]:
                 argv.append("--" + flag)
         if args.get("kind"):
             argv += ["--kind", str(args["kind"])]
+    if args.get("as_json"):
+        argv.append("--json")
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -1042,6 +1173,23 @@ def blood_inspect(ctx: ToolCall, inputs: BloodInspectInputs) -> dict[str, Any]:
         "stdout": out,
         "stderr": err,
     }
+    if args.get("as_json"):
+        parsed = _parse_json_value(raw.get("stdout", ""))
+        if isinstance(parsed, list) and action == "map":
+            rows = []
+            for item in parsed[:300]:
+                if isinstance(item, dict):
+                    rows.append({
+                        "name": item.get("name"), "kind": item.get("kind"),
+                        "file": item.get("file"), "sig": item.get("sig"),
+                    })
+            payload["report"] = {"items": rows, "total": len(parsed)}
+        elif isinstance(parsed, dict) and action == "show":
+            text, _ = _clip(str(parsed.get("text") or ""), 12000)
+            payload["report"] = {
+                "ok": parsed.get("ok"), "name": parsed.get("name"),
+                "hash": parsed.get("hash"), "text": text,
+            }
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload
@@ -1207,12 +1355,28 @@ def blood_profile(ctx: ToolCall, inputs: BloodProfileInputs) -> dict[str, Any]:
         argv += ["--callers", str(args["callers"]).strip()]
     if args.get("alloc"):
         argv.append("--alloc")
-    for key, flag in (("limit", "--limit"), ("runs", "--runs"), ("warmup", "--warmup")):
+    for key, flag in (("limit", "--limit"), ("runs", "--runs"), ("warmup", "--warmup"), ("bytes_count", "--bytes")):
         value = args.get(key)
         if value is not None:
             argv += [flag, str(int(value))]
+    for key, flag in (("save", "--save"), ("compare", "--compare"), ("against", "--against"),
+                      ("fn", "--fn"), ("threads", "--threads"), ("allow_exit", "--allow-exit"),
+                      ("target", "--target")):
+        value = str(args.get(key) or "").strip()
+        if value:
+            argv += [flag, value]
+    if args.get("prove"):
+        argv.append("--prove")
+    if args.get("heap_live"):
+        argv.append("--heap-live")
+    if args.get("no_checksum"):
+        argv.append("--no-checksum")
     if args.get("as_json"):
         argv.append("--json")
+    run_args = [str(a) for a in args.get("args") or []]
+    if run_args:
+        argv.append("--")
+        argv += run_args
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -1232,6 +1396,122 @@ def blood_profile(ctx: ToolCall, inputs: BloodProfileInputs) -> dict[str, Any]:
             payload["report"] = report
             if report.get("failure"):
                 payload["ok"] = False
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Rewrite Blood code for an upgrade")
+def blood_rewrite(ctx: ToolCall, inputs: BloodRewriteInputs) -> dict[str, Any]:
+    """Run `blood rewrite`: list the built-in passes (action=list), preview the diff of a compiler
+    version upgrade (`to_version`, optional `from_version`), one pass (`pass_name`) or a RULES.blood
+    script (`rules`), and write it only with `action="apply"` (`--apply`). Preview is the default
+    and edits no files; `allow_dirty` permits a dirty git worktree."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    action = args["action"]
+    argv = ["rewrite"]
+    if action == "list":
+        argv.append("--list")
+        cwd = Path.cwd()
+    else:
+        cwd, error = _resolve_cwd(args)
+        if error:
+            return error
+        to_version = str(args.get("to_version") or "").strip()
+        from_version = str(args.get("from_version") or "").strip()
+        pass_name = str(args.get("pass_name") or "").strip()
+        rules = str(args.get("rules") or "").strip()
+        if not (to_version or pass_name or rules):
+            return _err("missing_argument", 'blood rewrite needs `to_version`, `pass_name` or `rules` (or action="list")')
+        if to_version:
+            argv += ["--to", to_version]
+        if pass_name:
+            argv += ["--pass", pass_name]
+        if rules:
+            argv.append(rules)
+        if from_version:
+            argv += ["--from", from_version]
+        if action == "apply":
+            argv.append("--apply")
+        if args.get("allow_dirty"):
+            argv.append("--allow-dirty")
+        for d in args.get("dirs") or []:
+            if str(d).strip():
+                argv += ["--in", str(d).strip()]
+    raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""), 16000)
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "action": action,
+        "project": str(cwd),
+        "stdout": out,
+        "stderr": err,
+    }
+    if action == "list":
+        payload["passes"] = [line.strip() for line in raw.get("stdout", "").splitlines() if line.strip()]
+        payload["applied"] = False
+    else:
+        payload["applied"] = action == "apply" and raw["exit_code"] == 0
+    if out_clipped or err_clipped:
+        payload["truncated"] = True
+    return payload
+
+
+@plugin.tool(toolset=TOOLSET, emoji="🩸", summary="Prune the Blood compiler cache")
+def blood_cache(ctx: ToolCall, inputs: BloodCacheInputs) -> dict[str, Any]:
+    """Run `blood cache prune [--max-gb N] [--dry-run]` to report or delete compiler cache
+    entries (in ~/.cache/blood or %LOCALAPPDATA%\\blood\\cache). `dry_run=true` only reports the
+    size; `report` carries entries, freed and remaining when blood prints them."""
+    blood, error = _blood_for(ctx)
+    if error:
+        return error
+    args = inputs.model_dump()
+    argv = ["cache", "prune"]
+    if args.get("max_gb") is not None:
+        argv += ["--max-gb", str(int(args["max_gb"]))]
+    if args.get("dry_run"):
+        argv.append("--dry-run")
+    if args.get("as_json"):
+        argv.append("--json")
+    raw = run_blood(blood, argv, Path.cwd(), _timeout(args, ctx))
+    if not raw.get("ok", False):
+        return _failure(raw)
+    out, out_clipped = _clip(raw.get("stdout", ""))
+    err, err_clipped = _clip(raw.get("stderr", ""))
+    payload: dict[str, Any] = {
+        "ok": raw["exit_code"] == 0,
+        "exit_code": raw["exit_code"],
+        "action": args["action"],
+        "dry_run": bool(args.get("dry_run")),
+        "stdout": out,
+        "stderr": err,
+    }
+    report: dict[str, Any] = {}
+    if args.get("as_json"):
+        parsed = _parse_json_text(raw.get("stdout", ""))
+        if parsed is not None:
+            report = {
+                "entries": parsed.get("removed_entries"),
+                "freed_bytes": parsed.get("freed_bytes"),
+                "remaining_bytes": parsed.get("remaining_bytes"),
+                "unmanaged_bytes": parsed.get("unmanaged_bytes"),
+                "total_before": parsed.get("total_before"),
+                "cap_bytes": parsed.get("cap_bytes"),
+                "scanned_entries": parsed.get("scanned_entries"),
+                "dry_run": parsed.get("dry_run"),
+                "disabled": parsed.get("disabled"),
+            }
+    if not report:
+        report = parse_cache_prune(raw.get("stdout", ""), raw.get("stderr", ""))
+    if report:
+        payload["report"] = report
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload

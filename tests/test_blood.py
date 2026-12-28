@@ -103,7 +103,7 @@ def test_manifest_matches_declarations():
     names = [tool.name for tool in blood.plugin.tools]
     declared = _manifest_tools()
     assert set(names) == set(declared), f"manifest {declared} vs plugin {names}"
-    assert len(names) == len(declared) == 12
+    assert len(names) == len(declared) == 14
     for tool in blood.plugin.tools:
         assert tool.toolset == "blood", f"{tool.name} has toolset {tool.toolset!r}"
         assert tool.emoji == "🩸"
@@ -114,7 +114,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.5.0" in text
+    assert "version: 0.6.0" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -313,6 +313,36 @@ def test_integration_project():
             r = _call(host, "blood_test", {"project": str(proj), "targets": ["prop.blood"], "fuzz": "50"})
             assert r["ok"] is True and r["summary"]["passed"] >= 1, r
             (proj / "prop.blood").unlink()
+
+            # Structured inspect output, cache prune, rewrite list, lint --dead, run --dev.
+            r = _call(host, "blood_inspect", {"project": str(proj), "action": "map", "query": "main.blood", "json": True})
+            assert r["ok"] is True and r["report"]["total"] >= 1, r
+            names = [row["name"] for row in r["report"]["items"]]
+            assert any(n.endswith("greet") for n in names), names
+            r = _call(host, "blood_inspect", {"project": str(proj), "action": "show", "query": "hello.greet", "json": True})
+            assert r["ok"] is True and r["report"]["name"].endswith("greet"), r
+            assert "pub fn greet" in r["report"]["text"], r["report"]
+            r = _call(host, "blood_inspect", {"action": "guide", "topic": "overview", "json": True})
+            assert r["ok"] is True and r["report"]["text"].strip(), r
+
+            r = _call(host, "blood_cache", {"action": "prune", "dry_run": True, "json": True})
+            assert r["ok"] is True, r
+            assert "entries" in r["report"] and "remaining_bytes" in r["report"], r["report"]
+
+            r = _call(host, "blood_rewrite", {"action": "list"})
+            assert r["ok"] is True and "namespace-semicolon" in r["passes"], r
+            r = _call(host, "blood_rewrite", {"project": str(proj), "action": "preview", "pass_name": "namespace-semicolon"})
+            if os.name == "nt":
+                assert r["ok"] is False and "linux or macos" in (r["stdout"] + r["stderr"]).lower(), r
+            else:
+                assert r["ok"] is True and r["applied"] is False, r
+            r = _call(host, "blood_rewrite", {"project": str(proj)})  # no selector
+            assert r["ok"] is False and r["error"] == "missing_argument", r
+
+            r = _call(host, "blood_check", {"project": str(proj), "mode": "lint", "dead": True})
+            assert r["exit_code"] in (0, 1), r  # --dead is accepted; clean projects exit 0
+            r = _call(host, "blood_run", {"project": str(proj), "dev": True})
+            assert r["ok"] is True and r["stdout"].strip(), r
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -451,6 +481,10 @@ def test_parse_json_reports():
     pr = blood.parse_profile_report(prof)
     assert pr["runs"] == 6 and pr["findings_total"] == 1 and pr["ok"] is True
     assert blood._parse_json_text("no json here") is None
+    cp = blood.parse_cache_prune("ok: cache prune (dry-run): would remove 3 entries, freeing 1.5 GiB (4.9 GiB remaining; 32 B unmanaged)\n")
+    assert cp["entries"] == 3 and cp["freed"] == "1.5 GiB" and cp["remaining"] == "4.9 GiB", cp
+    assert blood.parse_cache_prune("nothing") == {}
+    assert blood._parse_json_value('[{"name": "a"}, {"name": "b"}]') == [{"name": "a"}, {"name": "b"}]
 
 
 def test_extended_argv_shapes():
@@ -487,7 +521,25 @@ def test_extended_argv_shapes():
                 _call(host, "blood_profile", {
                     "project": str(base), "entry": "p.main", "release": True, "limit": 4,
                     "runs": 2, "warmup": 1, "json": True, "alloc": True, "callers": "src",
+                    "save": "before", "compare": "before", "against": "python3 base.py", "fn": "parse",
+                    "threads": "1,2", "prove": True, "heap_live": True, "no_checksum": True,
+                    "allow_exit": "0,3", "bytes": 1024, "target": "x86_64-linux-gnu", "args": ["--n", "7"],
                 })
+                _call(host, "blood_test", {
+                    "project": str(base), "tag": ["fast", "net"], "skip_tag": ["slow"], "trials": 50,
+                    "timeout": "30", "update": True, "last": True, "failed": True, "guard": "underflow",
+                    "sanitizer": "ubsan", "dev": True,
+                })
+                _call(host, "blood_check", {"project": str(base), "mode": "lint", "dead": True, "entry": ["p.main"]})
+                _call(host, "blood_build", {"project": str(base), "entry": "p.main", "pgo": "generate=prof", "rt_prefix": "p"})
+                _call(host, "blood_run", {"project": str(base), "dev": True})
+                _call(host, "blood_inspect", {"project": str(base), "action": "map", "query": "main.blood", "json": True})
+                _call(host, "blood_inspect", {"project": str(base), "action": "show", "query": "p.main", "json": True})
+                _call(host, "blood_inspect", {"action": "guide", "topic": "std", "json": True})
+                _call(host, "blood_rewrite", {"project": str(base), "action": "preview", "to_version": "0.0.25",
+                                              "from_version": "0.0.24", "allow_dirty": True, "dirs": ["src"]})
+                _call(host, "blood_rewrite", {"project": str(base), "action": "apply", "rules": "rules.blood"})
+                _call(host, "blood_cache", {"action": "prune", "max_gb": 2, "dry_run": True, "json": True})
         finally:
             blood.run_blood = real
 
@@ -511,8 +563,34 @@ def test_extended_argv_shapes():
         assert calls[4][0] == "bench" and "--json" in calls[4] and "inc" in calls[4], calls[4]
         prof_argv = calls[5]
         assert prof_argv[:2] == ["profile", "p.main"], prof_argv
-        for flag in ("--release", "--limit", "--runs", "--warmup", "--json", "--alloc", "--callers"):
+        for flag in ("--release", "--limit", "--runs", "--warmup", "--json", "--alloc", "--callers",
+                     "--save", "--compare", "--against", "--fn", "--threads", "--prove", "--heap-live",
+                     "--no-checksum", "--allow-exit", "--bytes", "--target"):
             assert flag in prof_argv, (flag, prof_argv)
+        assert prof_argv[prof_argv.index("--bytes") + 1] == "1024", prof_argv
+        assert prof_argv[prof_argv.index("--") + 1:] == ["--n", "7"], prof_argv
+        assert prof_argv.index("--json") < prof_argv.index("--"), prof_argv
+        extra_test = calls[6]
+        assert extra_test[:1] == ["test"], extra_test
+        for flag in ("--tag", "--skip-tag", "--trials", "--timeout", "--update", "--last", "--failed",
+                     "--guard=underflow", "--ubsan", "--dev"):
+            assert flag in extra_test, (flag, extra_test)
+        assert extra_test.count("--tag") == 2 and "fast" in extra_test and "net" in extra_test
+        dead_argv = calls[7]
+        assert "--dead" in dead_argv and "--entry" in dead_argv and "p.main" in dead_argv, dead_argv
+        pgo_argv = calls[8]
+        assert "--pgo" in pgo_argv and "generate=prof" in pgo_argv and "--rt-prefix" in pgo_argv and "p" in pgo_argv
+        assert calls[9] == ["run", "--dev"], calls[9]
+        assert "--json" in calls[10] and calls[10][0] == "map", calls[10]
+        assert "--json" in calls[11] and calls[11][0] == "show", calls[11]
+        assert calls[12] == ["guide", "std", "--json"], calls[12]
+        rw = calls[13]
+        assert rw[0] == "rewrite" and "--to" in rw and "0.0.25" in rw and "--from" in rw and "--allow-dirty" in rw, rw
+        assert "--apply" not in rw and "--in" in rw and "src" in rw, rw
+        rw_apply = calls[14]
+        assert "--apply" in rw_apply and "rules.blood" in rw_apply, rw_apply
+        cache_argv = calls[15]
+        assert cache_argv == ["cache", "prune", "--max-gb", "2", "--dry-run", "--json"], cache_argv
     finally:
         shutil.rmtree(base, ignore_errors=True)
 

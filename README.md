@@ -4,7 +4,7 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that drives the
 [Blood](https://github.com/anomalyco/blood) language compiler (`blood-lang.org`) from chat —
-twelve typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
+fourteen typed tools declared with the Hermes Python SDK (`hermes_sdk`), argv-only execution,
 no network calls of the plugin's own.
 
 ```bash
@@ -18,14 +18,16 @@ hermes plugins enable bloodmes
 |---|---|
 | `blood_status` | Finds the `blood` executable, reports its version, whether `clang` / `lld-link` are reachable, and (Windows) the Windows SDK version + MSVC `vcruntime.lib` |
 | `blood_new` | `blood new <path>` — creates a project (`--name`, `--lib`, `--workspace`) |
-| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts; `fuzz`, `seeds`, `replay`, `trace`, `fail_fast`, `show_output`, `slowest`, `exact`, `json` |
-| `blood_check` | `blood check` or `blood lint` (optional `--fix`, `--dry-run`, `json`) |
-| `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--opt 0-3\|s\|z] [--lto off\|thin\|full] [--asan/--tsan/--ubsan] [--symbols] [--emit-header PATH] [--target …]` |
-| `blood_run` | `blood run [ENTRY] [-- ARGS…]` |
-| `blood_inspect` | `blood show`, `blood map`, `blood guide` — signatures, docs, code maps, offline guides |
-| `blood_profile` | `blood profile` — runtime/compiler diagnosis of an entry (`--release`, `--sample`, `--lines`, `--callers`, `--alloc`, `--limit`, `--runs`, `--json`) |
+| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts. Flags: `fuzz`, `seeds`, `replay`, `trace`, `fail_fast` (`-x`), `show_output`, `slowest`, `exact`, `tag`, `skip_tag`, `trials`, `timeout`, `update`, `last`, `failed`, `guard`, `sanitizer` (`--asan/--tsan/--ubsan`), `dev`, `json`. `fuzz`/`trace` switch to `engine: "vm"` automatically |
+| `blood_check` | `blood check` or `blood lint` (`--fix`, `--dry-run`, `--dead`, `--entry`, `json`) |
+| `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--dev\|--release] [--opt 0-3\|s\|z] [--lto off\|thin\|full] [--asan/--tsan/--ubsan] [--symbols] [--emit-header PATH] [--pgo off\|generate[=DIR]\|use=PATH] [--rt-prefix NAME] [--target …]` |
+| `blood_run` | `blood run [ENTRY] [--dev\|--release] [--symbols] [--target …] [-- ARGS…]` |
+| `blood_inspect` | `blood show`, `blood map`, `blood guide` — signatures, docs, code maps, offline guides; `json` returns a trimmed `report` (map rows / show text / guide text) |
+| `blood_profile` | `blood profile` — runtime/compiler diagnosis of an entry: `release`, `sample`, `lines`, `callers`, `alloc`, `limit`, `runs`, `warmup`, `save`, `compare`, `against`, `fn`, `threads`, `prove`, `heap_live`, `no_checksum`, `allow_exit`, `bytes`, `target`, `args`, `json` |
 | `blood_pkg` | `blood pkg add\|remove\|update\|lock\|fetch\|why\|info` — dependencies (`--test`, `--caps`, `--allow-ffi`, `--dry-run`, `--offline`, Git `--tag/--branch/--rev`) |
 | `blood_bench` | `blood bench` — run the project's `bench_*` functions (`-k`, `--samples`, `--min-ms`, `--save`, `--compare`, `json`) |
+| `blood_rewrite` | `blood rewrite` — `action: list` shows built-in passes, `preview` (default) shows the diff of a version upgrade (`to_version`, `from_version`), one pass (`pass_name`) or a `rules` script, and `apply` writes it (`--apply`, `--allow-dirty`, `--in DIR`). Preview edits nothing. Linux/macOS only (blood refuses it on Windows) |
+| `blood_cache` | `blood cache prune` — report or delete compiler cache entries (`dry_run`, `max_gb`, `json` → entries, freed / remaining bytes, cap) |
 | `blood_update_check` | `blood update --check` — is a newer compiler out? (`state`: `current` \| `update_available` \| `error`; downloads nothing) |
 | `blood_toolchain` | `blood toolchain list\|use\|install\|default` — list compilers or write the `toolchain:` pin into the project |
 
@@ -39,6 +41,8 @@ It also ships Blood's official agent skill (registered as `bloodmes:blood`).
 - **Parsed results** — `blood_test` returns structured counts, plus a hint when a test is refused
   because of the engine (`seed`/`Tape` property tests and `Deterministic` task tests need
   `engine: "vm"`; host-effect tests such as `dbg`, `MemFs`, `Stdio` need `engine: "native"`).
+  `json: true` on `blood_test`, `blood_check`, `blood_bench`, `blood_profile`, `blood_inspect`
+  and `blood_cache` returns a trimmed `report` (counts, tests, findings, rows) instead of text.
 - **Safe execution** — argv lists only (`shell=False`), per-call timeout, output clipping, runs in
   the resolved project directory (nearest `package.blood`/`workspace.blood`).
 - **Network is opt-in by design** — the plugin's own code never opens a socket. `blood_pkg`
@@ -66,31 +70,56 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 - Native builds: Clang 16+ and (Windows) MSVC Build Tools + Windows SDK. `engine: "vm"` tests and
   `blood guide`/`blood show` work without a linker.
 
+## Troubleshooting
+
+- **`blood_not_found`** — install Blood (or `brew`/`install.sh`/`install.ps1`), then set
+  `blood_path` if it lives somewhere unusual. On Windows the plugin also reads the user PATH from
+  `HKCU\Environment` and `%LOCALAPPDATA%\Programs\Blood\bin`.
+- **`blood test` says Clang is missing** (`could not start clang.exe`) — install LLVM/Clang 16+
+  and `lld-link` (Windows: `winget install LLVM.LLVM`), or pass `engine: "vm"` for tests that do
+  not need a browser-native build.
+- **Property tests or `Tape`/`Deterministic` tasks are refused** — they need `engine: "vm"`.
+  `fuzz` and `trace` set it automatically; asking for `fuzz` with `engine: "native"` returns
+  `bad_argument`.
+- **`--fuzz`/`--trace` with `-k`** — `--trace` wants exactly one test target (positional) or
+  `replay`, so pass `targets: ["file.blood"]` instead of a `-k` filter.
+- **`blood rewrite` fails on Windows** — Blood refuses rewrite there: `blood rewrite requires
+  Linux or macOS on a live filesystem`. `action: "list"` still works everywhere; preview/apply
+  need Linux, macOS or WSL.
+- **A link fails on Windows** — call `blood_status` first: it reports `windows_sdk` and
+  `msvc_crt`. Missing values mean the Windows SDK or MSVC Build Tools C++ workload is not
+  installed (needed by `lld-link`).
+- **Cache growing** — `blood_cache` with `action: "prune"`, `dry_run: true`, `json: true` reports
+  entries and bytes; drop `dry_run` to delete (cache lives in `~/.cache/blood`,
+  `%LOCALAPPDATA%\blood\cache` on Windows).
+- **Output is long** — responses are clipped at ~12k characters (`truncated: true`); use `-k`,
+  `targets`, or `json: true` to narrow.
+
 ## Verified
 
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
 - `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
-  Hermes checkout) — 14/14. Uses the SDK's `TestHost` + `FakeServices` and the real `blood` CLI
-  against a throwaway project: `new`, `test`, `test --list`, `check`, `lint`, `run`, `build`, a
-  failing test reported as `failed=1`, `pkg add --dry-run --offline` (falls back to an online
-  dry-run, or skips the probe, when the package mirror is not cached yet), `pkg why`,
-  `toolchain list`, `bench` (empty project and a real `bench_*` function), plus unit tests for
-  the argv each new tool builds, the `update --check` exit-code states, the mirror-offline hint,
-  the `--json` report parsers, and invalid arguments refused before the tool runs. New in 0.5.0:
-  live `bench --json`, `test --json`, `lint --json`, `profile --json`, and `fuzz` on a property test.
-- `hermes plugins doctor <dir> --ci` — `registrations: 12 tool(s), 0 hook(s)`.
+  Hermes checkout) — **14/14**. Uses the SDK's `TestHost` + `FakeServices` and the real `blood`
+  CLI against a throwaway project: `new`, `test`, `test --list`, `test --json`, `check`, `lint`,
+  `lint --json`, `lint --dead`, `run`, `run --dev`, `build`, a failing test reported as `failed=1`,
+  `pkg add --dry-run --offline`, `pkg why`, `toolchain list`, `bench` (empty project and a real
+  `bench_*` function, table and `--json`), `profile --json`, `fuzz` on a property test, `inspect`
+  (`map`/`show`/`guide` with `--json`), `cache prune --dry-run --json`, `rewrite --list`; plus unit
+  tests for every argv shape (all new flags), the `update --check` exit-code states, the
+  mirror-offline hint, and the JSON report parsers (`test`, `lint`, `bench`, `profile`, `cache`).
+- `hermes plugins doctor <dir> --ci` — `registrations: 14 tool(s), 0 hook(s)`.
 - `hermes plugins validate <dir> --require-sdk` — passed (SDK declarations match, security scan
   safe, declared tools match, no core overrides).
 - Every tool exercised from a live session via `hermes chat -q`.
 
-The suite also passes on Linux x86-64 (11/11 for the 0.4.0 set; the mirror-hint test added in
-0.4.1 brings it to 12), once Blood's package mirror has been cached — the first `blood pkg add`
-without `--offline` fetches it. On a clean machine the offline probe fails with `Git mirror
-unavailable offline`; the test then retries the dry-run without `offline`, and skips the probe if
-even that cannot reach the network.
+The suite also passes on Linux x86-64 once Blood's package mirror has been cached — the first
+`blood pkg add` without `--offline` fetches it. On a clean machine the offline probe fails with
+`Git mirror unavailable offline`; the test then retries the dry-run without `offline`, and skips
+the probe if even that cannot reach the network. `blood_rewrite` preview/apply are tested live
+only on Linux/macOS (on Windows the test asserts blood's refusal message).
 
-Resolution there follows Blood's standard install locations (`~/.blood/bin/blood`,
+Resolution on Linux/macOS follows Blood's standard install locations (`~/.blood/bin/blood`,
 `~/.local/blood/blood`, PATH). The suite has not been run on macOS yet.
 
 ## Tests
@@ -110,7 +139,8 @@ when no `blood` is found; without `hermes_sdk` the suite prints SKIP and exits 0
 - Reads: the plugin's bundled skill files; on Windows the `HKCU\Environment\Path` value to locate a
   fresh install.
 - Writes: nothing of its own beyond the user's own Blood commands (`blood new`, `blood build -o`,
-  `blood lint --fix`, `blood pkg add/remove`, `blood toolchain use` write where Blood writes).
+  `blood lint --fix`, `blood rewrite --apply`, `blood pkg add/remove`, `blood toolchain use`,
+  `blood cache prune` write where Blood writes).
 - Network: none in the plugin's own code. `blood_update_check` runs `blood update --check` (one
   request to the release endpoint, nothing downloaded); `blood_pkg` and `blood_toolchain` pass
   `--offline` / `offline: true` through to blood when you ask for it. No credentials, no telemetry.
@@ -120,7 +150,7 @@ when no `blood` is found; without `hermes_sdk` the suite prints SKIP and exits 0
 ```
 plugin.yaml        manifest (tools, settings)
 docs/banner.jpg    1200x600 catalog banner
-__init__.py        hermes_sdk.Plugin with eleven @plugin.tool declarations + plugin.skill("blood", ...)
+__init__.py        hermes_sdk.Plugin with fourteen @plugin.tool declarations + plugin.skill("blood", ...)
 skills/blood/      bundled official Blood skill (MIT, from anomalyco/blood)
 tests/test_blood.py
 ```

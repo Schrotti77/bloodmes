@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+- New tool `blood_rewrite` (14 tools): `action` = `list` / `preview` / `apply`; `to_version`,
+  `from_version`, `pass_name`, `rules`, `allow_dirty`, `dirs`. Preview is the default and edits
+  nothing; `list` works everywhere, preview/apply are Linux/macOS only (blood's own rule).
+- New tool `blood_cache`: `blood cache prune` with `dry_run`, `max_gb`, `json` (structured
+  `report` with entries, freed/remaining bytes, cap; a text fallback parser is used without json).
+- `blood_inspect`: `json` returns a trimmed `report` — map rows (`items`, `total`), show
+  (`name`, `hash`, `text`), guide (`topic`, `text`).
+- `blood_test`: `tag`, `skip_tag`, `trials`, `timeout`, `update`, `last`, `failed`, `guard`
+  (`on` / `underflow`), `sanitizer` (`asan`/`tsan`/`ubsan`), `dev`.
+- `blood_check`: `dead` (`--dead`) and `entry` (`--entry NAME`) for lint.
+- `blood_build`: `pgo` (`off` / `generate[=DIR]` / `use=PATH`) and `rt_prefix`.
+- `blood_run`: `dev` (`--dev`).
+- `blood_profile`: `save`, `compare`, `against`, `fn`, `threads`, `prove`, `heap_live`,
+  `no_checksum`, `allow_exit`, `bytes` (alias so it does not shadow `str.bytes`), `target`, `args`
+  (after `--`, with `--json` placed before the separator).
+- New helper `_parse_json_value` (object or array) and `parse_cache_prune`.
+- README: full 14-tool table, Troubleshooting section, updated Verified / Layout.
+- Tests stay 14/14: extra live cases (inspect map/show/guide json, cache prune dry-run json,
+  rewrite list + missing selector + Windows refusal, lint --dead, run --dev, profile flags) and
+  extended argv-shape assertions for every new flag.
+
 ## 0.5.0
 
 - New tool `blood_profile` (12 tools): `blood profile [ENTRY] [TARGET...]` with `release`, `sample`,
