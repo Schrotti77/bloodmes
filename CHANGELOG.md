@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+- `blood_test` retry limit (`max_attempts`, default 3; optional, 1-100): consecutive failed runs are
+  counted per project + test selection (targets, filter, exact, tags) in
+  `<data_dir>/test_attempts.json` (fields: attempts, failing_test, last_error, updated).
+  - The run that reaches the limit returns `stop: true`, `error: "retry_limit_reached"`,
+    `failing_test`, `last_error`, `attempts`, `attempts_left` and a message telling Hermes to stop
+    and show the user the failing test, its last error and the attempted count.
+  - Further calls for that selection return `blocked: true`, `error: "retry_limit_reached"` and do
+    not execute `blood test`.
+  - A passing run resets the count; `reset_attempts: true` clears it before running; `/blood reset`
+    (and `/blood reset all`) clear it from chat.
+  - Setup errors never count: `blood_not_found`, timeout/OS errors, missing compiler, offline
+    mirror, no tests matched (no parsed summary). `list_only` bypasses the counter.
+- New helpers `extract_failures` (failing test + last error from text or `--json` report),
+  `load_attempts`, `save_attempts`, `_test_selection`, `_retry_limit_message`; `parse_test_report`
+  rows now carry `detail`.
+- Tests 19/19: `test_retry_limit_reached`, `test_retry_resets_after_pass`, `test_retry_manual_reset`,
+  `test_retry_setup_errors_not_counted`, plus a real-CLI failing-test block in the integration test
+  (blocked call does not run after the test file is fixed; `reset_attempts` then passes).
+- Bundled skill `skills/blood/SKILL.md` notes the retry limit and how to reset; README gained a
+  "Retry limit on `blood_test`" section and `/blood reset` in the slash list.
+
 ## 0.7.0
 
 - New `/blood` slash command (`@plugin.command("blood", argument_mode="text")`): works without the

@@ -17,6 +17,10 @@ Fourteen tools over the local `blood` executable, declared with the Hermes Pytho
   blood_update_check  `blood update --check` — is a newer compiler out?
   blood_toolchain     `blood toolchain list|use|install|default` — list or pin compiler versions
 
+`blood_test` counts consecutive failed runs per project and test selection: after `max_attempts`
+(default 3) it stops running the tests and returns `error: "retry_limit_reached"` with the failing
+test, its last error and the attempt count — reset with `reset_attempts: true` or `/blood reset`.
+
 Every command runs as an argv list (no shell) in the resolved project directory, with the blood
 binary's own directory prepended to PATH so a freshly installed compiler works even when the host
 process inherited an older PATH. The plugin's own code makes no network calls; `blood_update_check`,
@@ -31,6 +35,7 @@ Ships the official Blood skill (skills/blood/SKILL.md + references) as `bloodmes
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -38,6 +43,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -427,6 +433,128 @@ def parse_cache_prune(stdout: str, stderr: str = "") -> dict[str, Any]:
     return result
 
 
+_FAIL_HEAD_RE = re.compile(r"^(?P<name>\S.*?) \(depth \d+, [^)]*\) \S+$")
+_FAIL_LINE_RE = re.compile(r"^\s+fail\b[^:]*:\s?(?P<detail>.*)$")
+_STOP_LINE_RE = re.compile(r"^\s*(rerun:|listed=\d+)")
+
+
+def extract_failures(stdout: str, stderr: str, report: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """Failing tests with their last error text, from the text output or a trimmed --json report."""
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if report:
+        for row in report.get("tests") or []:
+            if str(row.get("stop") or "").lower() == "failed":
+                name = str(row.get("name") or "").strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    found.append({"test": name, "error": str(row.get("detail") or "").strip()[:1200]})
+    lines = ((stdout or "") + "\n" + (stderr or "")).splitlines()
+    current: str | None = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        head = _FAIL_HEAD_RE.match(line.strip())
+        if head:
+            current = head.group("name").strip()
+            i += 1
+            continue
+        m = _FAIL_LINE_RE.match(line)
+        if m and current and current not in seen:
+            parts = [m.group("detail").strip()]
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if (not nxt.strip() or _FAIL_LINE_RE.match(nxt) or _FAIL_HEAD_RE.match(nxt.strip())
+                        or _STOP_LINE_RE.match(nxt)):
+                    break
+                parts.append(nxt.rstrip())
+                j += 1
+            seen.add(current)
+            found.append({"test": current, "error": "\n".join(x for x in parts if x).strip()[:1200]})
+            i = j
+            continue
+        if _STOP_LINE_RE.match(line):
+            current = None
+        i += 1
+    return found
+
+
+ATTEMPTS_FILE = "test_attempts.json"
+DEFAULT_MAX_ATTEMPTS = 3
+
+
+def _attempts_path(ctx: Any) -> Path | None:
+    try:
+        base = Path(ctx.services.data_dir)
+    except Exception:
+        return None
+    return base / ATTEMPTS_FILE
+
+
+def load_attempts(ctx: Any) -> dict[str, Any]:
+    """Consecutive-failure counters kept in the plugin data dir (empty when missing or unreadable)."""
+    path = _attempts_path(ctx)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_attempts(ctx: Any, data: dict[str, Any]) -> None:
+    path = _attempts_path(ctx)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _test_selection(cwd: Path, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Stable key for one project + one test selection (targets, filter, exact, tags)."""
+    selection = {
+        "targets": [str(t) for t in (args.get("targets") or []) if str(t).strip()],
+        "filter": str(args.get("filter") or ""),
+        "exact": bool(args.get("exact")),
+        "tag": [str(t) for t in (args.get("tag") or []) if str(t).strip()],
+        "skip_tag": [str(t) for t in (args.get("skip_tag") or []) if str(t).strip()],
+    }
+    blob = json.dumps({"project": str(cwd), **selection}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16], selection
+
+
+def _selection_label(selection: dict[str, Any]) -> str:
+    bits: list[str] = []
+    if selection.get("targets"):
+        bits.append("targets=" + ", ".join(selection["targets"]))
+    if selection.get("filter"):
+        bits.append(f"filter={selection['filter']!r}")
+    if selection.get("tag"):
+        bits.append("tag=" + ",".join(selection["tag"]))
+    if selection.get("skip_tag"):
+        bits.append("skip=" + ",".join(selection["skip_tag"]))
+    return "; ".join(bits) or "project tests"
+
+
+def _retry_limit_message(attempts: int, max_attempts: int, failing_test: str,
+                         last_error: str, selection: dict[str, Any]) -> str:
+    return (
+        f"STOP retrying: `blood test` ({_selection_label(selection)}) has failed {attempts} "
+        f"consecutive time(s) (limit {max_attempts}). Do not call blood_test for this selection "
+        f"again and do not guess at fixes. Tell the user: failing test `{failing_test or 'unknown'}`, "
+        f"last error: {(last_error or 'unknown error')[:600]}, attempts: {attempts}/{max_attempts}. "
+        "To continue, the user must say so; then call blood_test with reset_attempts=true "
+        "(or the user can run /blood reset)."
+    )
+
+
 def parse_test_report(parsed: dict[str, Any]) -> dict[str, Any]:
     """Trim `blood test --json` to counts, per-test rows and refusals."""
     choices = parsed.get("choices") or []
@@ -443,6 +571,7 @@ def parse_test_report(parsed: dict[str, Any]) -> dict[str, Any]:
             "tier": c.get("tier"),
             "refusal": c.get("refusal") or "",
             "stop": obs.get("stop") or "",
+            "detail": str(obs.get("detail") or "")[:800],
         })
     counts = {k: parsed.get(k) for k in (
         "ok", "listed", "picked", "executed", "passed", "failed", "skipped", "refused",
@@ -609,6 +738,14 @@ class BloodTestInputs(ToolParams):
     guard: Optional[Literal["on", "underflow"]] = Field(default=None, description="Enable the runtime guard, optionally for underflow only (--guard / --guard=underflow).")
     sanitizer: Optional[Literal["asan", "tsan", "ubsan"]] = Field(default=None, description="Build test binaries with a sanitizer (--asan / --tsan / --ubsan).")
     dev: bool = Field(default=False, description="Unoptimized test build (--dev; the default).")
+    max_attempts: int = Field(
+        default=3, ge=1, le=100,
+        description="Stop retrying after this many consecutive failed runs for the same project and test selection (default 3). Only runs where blood test executed and tests failed count; setup errors (Blood missing, no compiler, offline mirror, timeout) do not.",
+    )
+    reset_attempts: bool = Field(
+        default=False,
+        description="Clear the consecutive-failure count for this project and test selection before running (call after the user says to continue / resets).",
+    )
     timeout_seconds: Optional[int] = Field(default=None, description="Override the plugin timeout (seconds).")
 
 
@@ -833,7 +970,15 @@ def blood_new(ctx: ToolCall, inputs: BloodNewInputs) -> dict[str, Any]:
 def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
     """Run `blood test` in a Blood project. Returns the parsed summary counts (picked, executed,
     passed, failed, skipped, refused) plus output. A run where some tests are refused by the engine
-    still reports ok when nothing failed, with a hint naming the engine to use."""
+    still reports ok when nothing failed, with a hint naming the engine to use.
+
+    Consecutive failed runs are counted per project and test selection (targets, filter, exact,
+    tags). After `max_attempts` (default 3) failures the tool refuses to run the tests again and
+    returns `error: "retry_limit_reached"` (and `stop: true` on the run that hit the limit) with
+    `failing_test`, `last_error`, `attempts`, `max_attempts` and a message telling you to stop and
+    report to the user. A passing run resets the count; so does `reset_attempts: true` (after the
+    user asks to continue) or `/blood reset`. Setup errors — Blood missing, no compiler, offline
+    mirror, timeout, no tests matched — never count as attempts."""
     blood, error = _blood_for(ctx)
     if error:
         return error
@@ -908,6 +1053,37 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
         argv.append("--dev")
     if args.get("as_json"):
         argv.append("--json")
+    counts_enabled = not args.get("list_only")
+    max_attempts = int(args.get("max_attempts") or DEFAULT_MAX_ATTEMPTS)
+    selection_key, selection = _test_selection(cwd, args)
+    attempts_store = load_attempts(ctx)
+    record = attempts_store.get(selection_key)
+    if not isinstance(record, dict):
+        record = None
+    if counts_enabled:
+        if args.get("reset_attempts"):
+            if selection_key in attempts_store:
+                attempts_store.pop(selection_key, None)
+                save_attempts(ctx, attempts_store)
+            record = None
+        elif record is not None and int(record.get("attempts") or 0) >= max_attempts:
+            attempts_had = int(record.get("attempts") or 0)
+            failing_test_saved = str(record.get("failing_test") or "")
+            last_error_saved = str(record.get("last_error") or "")
+            return {
+                "ok": False,
+                "blocked": True,
+                "error": "retry_limit_reached",
+                "project": str(cwd),
+                "selection": selection,
+                "attempts": attempts_had,
+                "max_attempts": max_attempts,
+                "failing_test": failing_test_saved,
+                "last_error": last_error_saved,
+                "message": _retry_limit_message(attempts_had, max_attempts, failing_test_saved,
+                                                last_error_saved, selection),
+                "hint": "Ask the user whether to continue; then call blood_test with reset_attempts=true. /blood reset also clears the counter.",
+            }
     raw = run_blood(blood, argv, cwd, _timeout(args, ctx))
     if not raw.get("ok", False):
         return _failure(raw)
@@ -954,6 +1130,35 @@ def blood_test(ctx: ToolCall, inputs: BloodTestInputs) -> dict[str, Any]:
         )
     if raw["exit_code"] == 2 and summary is not None and summary["picked"] == 0:
         payload["hint"] = "exit 2: blood test matched no tests (check the target names or -k filter)."
+    if counts_enabled and summary is not None:
+        if passed:
+            if selection_key in attempts_store:
+                attempts_store.pop(selection_key, None)
+                save_attempts(ctx, attempts_store)
+            payload["attempts"] = 0
+        elif summary["failed"] > 0:
+            failures = extract_failures(raw.get("stdout", ""), raw.get("stderr", ""), report)
+            failing_test = failures[0]["test"] if failures else str((record or {}).get("failing_test") or "")
+            last_error = failures[0]["error"] if failures else str((record or {}).get("last_error") or "")
+            n = int((record or {}).get("attempts") or 0) + 1
+            attempts_store[selection_key] = {
+                "project": str(cwd),
+                "selection": selection,
+                "attempts": n,
+                "failing_test": failing_test,
+                "last_error": last_error,
+                "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            save_attempts(ctx, attempts_store)
+            payload["attempts"] = n
+            payload["max_attempts"] = max_attempts
+            payload["attempts_left"] = max(0, max_attempts - n)
+            payload["failing_test"] = failing_test
+            payload["last_error"] = last_error
+            if n >= max_attempts:
+                payload["stop"] = True
+                payload["error"] = "retry_limit_reached"
+                payload["message"] = _retry_limit_message(n, max_attempts, failing_test, last_error, selection)
     if out_clipped or err_clipped:
         payload["truncated"] = True
     return payload
@@ -1620,6 +1825,7 @@ _SLASH_HELP = """BLOODMES — Blood compiler slash command
   /blood cache [args]         blood cache prune
   /blood toolchain [args]     blood toolchain list|use|install|default
   /blood update-check         blood update --check
+  /blood reset [all]          clear the consecutive-failure counters (current project, or all)
 
 Everything after the verb is passed to `blood` verbatim (quote paths with spaces).
 Runs in the nearest package.blood/workspace.blood project at or above the working directory,
@@ -1648,6 +1854,21 @@ def blood_slash(ctx: CommandContext, raw_args: str) -> str:
     verb, rest = argv[0].lower(), argv[1:]
     if verb == "status":
         return _status_text(blood)
+    if verb == "reset":
+        scope_all = any(w.lower() == "all" for w in rest)
+        cwd_now, _ = _resolve_cwd({}, require_project=False)
+        store = load_attempts(ctx)
+        if scope_all:
+            cleared = len(store)
+            store = {}
+        else:
+            keys = [k for k, v in store.items() if isinstance(v, dict) and v.get("project") == str(cwd_now)]
+            cleared = len(keys)
+            for k in keys:
+                store.pop(k, None)
+        save_attempts(ctx, store)
+        where = "all projects" if scope_all else str(cwd_now)
+        return f"cleared {cleared} retry counter(s) for {where}; run /blood test to try again."
     if verb in ("update-check", "update_check"):
         verb, rest = "update", ["--check"] + rest
     cwd, _ = _resolve_cwd({}, require_project=False)

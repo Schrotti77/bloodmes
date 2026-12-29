@@ -15,6 +15,16 @@ Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB
 
 The `v0.0.25` snapshot matches the syntax below.
 
+> **BLOODMES (Hermes Agent plugin):** when these tools are available, prefer `blood_test` /
+> `blood_check` / `blood_build` / ... and the `/blood` slash command over raw shell. `blood_test`
+> stops after `max_attempts` (default 3) consecutive failed runs for the same project and test
+> selection and returns `error: "retry_limit_reached"` (with `failing_test`, `last_error`,
+> `attempts`, and `stop: true` on the run that hit the limit). Do not retry past it and do not
+> guess fixes: show the user the failing test, its last error and the attempt count. Retry only
+> when the user says to continue, then call `blood_test` with `reset_attempts: true` (or the user
+> runs `/blood reset`). Setup errors (Blood missing, no compiler, offline mirror, timeout) never
+> count as attempts.
+
 ## Write this
 
 | Write | Not |

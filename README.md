@@ -18,7 +18,7 @@ hermes plugins enable bloodmes
 |---|---|
 | `blood_status` | Finds the `blood` executable, reports its version, whether `clang` / `lld-link` are reachable, and (Windows) the Windows SDK version + MSVC `vcruntime.lib` |
 | `blood_new` | `blood new <path>` — creates a project (`--name`, `--lib`, `--workspace`) |
-| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts. Flags: `fuzz`, `seeds`, `replay`, `trace`, `fail_fast` (`-x`), `show_output`, `slowest`, `exact`, `tag`, `skip_tag`, `trials`, `timeout`, `update`, `last`, `failed`, `guard`, `sanitizer` (`--asan/--tsan/--ubsan`), `dev`, `json`. `fuzz`/`trace` switch to `engine: "vm"` automatically |
+| `blood_test` | `blood test` with parsed `picked / executed / passed / failed / skipped / refused` counts. Flags: `fuzz`, `seeds`, `replay`, `trace`, `fail_fast` (`-x`), `show_output`, `slowest`, `exact`, `tag`, `skip_tag`, `trials`, `timeout`, `update`, `last`, `failed`, `guard`, `sanitizer` (`--asan/--tsan/--ubsan`), `dev`, `json`; retry limit `max_attempts` (default 3) / `reset_attempts` (see below). `fuzz`/`trace` switch to `engine: "vm"` automatically |
 | `blood_check` | `blood check` or `blood lint` (`--fix`, `--dry-run`, `--dead`, `--entry`, `json`) |
 | `blood_build` | `blood build [ENTRY] [-o OUT] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--dev\|--release] [--opt 0-3\|s\|z] [--lto off\|thin\|full] [--asan/--tsan/--ubsan] [--symbols] [--emit-header PATH] [--pgo off\|generate[=DIR]\|use=PATH] [--rt-prefix NAME] [--target …]` |
 | `blood_run` | `blood run [ENTRY] [--dev\|--release] [--symbols] [--target …] [-- ARGS…]` |
@@ -48,11 +48,34 @@ Works without the model (even when tools are hidden):
 /blood pkg why | add ...     blood pkg ...
 /blood new "C:/work/hello"   blood new
 /blood rewrite ... | cache prune | toolchain ... | update-check
+/blood reset [all]           clear the blood_test consecutive-failure counters
 ```
 
 Everything after the verb goes to `blood` verbatim (quote paths with spaces). It runs in the
 nearest `package.blood`/`workspace.blood` project at or above the working directory, otherwise the
 working directory; timeout is `timeout_seconds` capped at 300 s here.
+
+## Retry limit on `blood_test`
+
+`blood_test` counts **consecutive failed runs** for each project + test selection (targets, `-k`
+filter, `exact`, tags) in the plugin data directory (`test_attempts.json`):
+
+- A run counts only when `blood test` actually ran and tests failed (`failed > 0`). It stores the
+  failing test and its last error.
+- A passing run resets the count to zero (and removes the record).
+- When the count reaches `max_attempts` (default **3**; pass `max_attempts` per call, 1–100): the
+  run that hit the limit returns `stop: true`, `error: "retry_limit_reached"`, `failing_test`,
+  `last_error`, `attempts`, `attempts_left`, and a `message` telling Hermes to stop and report to
+  the user. The **next** call for that selection does not run `blood test` at all: it returns
+  `blocked: true`, `error: "retry_limit_reached"` with the same failing test / last error / attempt
+  count and the reset instructions.
+- `list_only: true` (just listing tests) is never blocked and never changes the count.
+- **Setup errors never count**: Blood missing (`blood_not_found`), timeout / OS errors, a compiler
+  error or missing Clang (`could not start clang`), an offline mirror, no tests matched (exit 2) —
+  none of them are recorded as attempts.
+- **Reset and continue**: after the user says to go on, call `blood_test` with
+  `reset_attempts: true` (the count is cleared and the run counts as attempt 1 if it fails again),
+  or the user can run `/blood reset` (current project) / `/blood reset all`.
 
 ## Why a plugin instead of just a skill
 
@@ -121,13 +144,15 @@ hermes config set plugins.entries.bloodmes.settings.blood_path "C:/Users/me/AppD
 Tested on Windows 11 x86-64 with Blood `0.0.25` and Hermes `v1.1.2`:
 
 - `python tests/test_blood.py` (with Hermes Agent's Python, or `PYTHONPATH` pointing at the
-  Hermes checkout) — **15/15**. Uses the SDK's `TestHost` + `FakeServices` and the real `blood`
+  Hermes checkout) — **19/19**. Uses the SDK's `TestHost` + `FakeServices` and the real `blood`
   CLI against a throwaway project: `new`, `test`, `test --list`, `test --json`, `check`, `lint`,
   `lint --json`, `lint --dead`, `run`, `run --dev`, `build`, a failing test reported as `failed=1`,
   `pkg add --dry-run --offline`, `pkg why`, `toolchain list`, `bench` (empty project and a real
   `bench_*` function, table and `--json`), `profile --json`, `fuzz` on a property test, `inspect`
   (`map`/`show`/`guide` with `--json`), `cache prune --dry-run --json`, `rewrite --list`, the `/blood`
-  slash command (`help`, `status`, `test`, `test -k greets`, `check`, `guide`, `new`, bad verb); plus unit
+  slash command (`help`, `status`, `test`, `test -k greets`, `check`, `guide`, `new`, bad verb), and
+  the retry limit (limit reached / blocked without running, reset after a pass, manual reset via
+  `reset_attempts` and `/blood reset`, setup errors not counted, per-selection counters); plus unit
   tests for every argv shape (all new flags), the `update --check` exit-code states, the
   mirror-offline hint, and the JSON report parsers (`test`, `lint`, `bench`, `profile`, `cache`).
 - `hermes plugins doctor <dir> --ci` — `registrations: 14 tool(s), 0 hook(s)`; the `/blood` slash

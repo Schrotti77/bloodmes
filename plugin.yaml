@@ -1,7 +1,7 @@
 name: bloodmes
 label: BLOODMES
 kind: standalone
-version: 0.7.0
+version: 0.8.0
 author: YAN-XBT
 homepage: https://github.com/YAN-XBT/bloodmes
 description: >
@@ -14,7 +14,9 @@ description: >
   accepts fuzz / seeds / replay / trace / fail-fast / slowest / show-output / tags / trials /
   sanitizers and a structured --json report; check, bench, profile and inspect do too. Also a
   `/blood` slash command (`/blood status`, `/blood test -k x`, `/blood build ...`, any blood args)
-  that runs without the model.
+  that runs without the model. `blood_test` enforces a retry limit (`max_attempts`, default 3) per
+  project and test selection: after the limit it stops running the tests and returns the failing
+  test, its last error and the attempt count; reset with `reset_attempts` or `/blood reset`.
   Resolves the blood executable even when the process PATH predates the install, runs every command
   as an argv list (no shell) in the project directory, and ships the official Blood skill.
   Requires a local Blood install. The plugin's own code makes no network calls; blood_pkg

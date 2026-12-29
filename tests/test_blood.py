@@ -96,6 +96,31 @@ def _call(host: TestHost, name: str, args: dict | None = None) -> dict:
     return result
 
 
+def _pkg_dir(prefix: str = "blood_plugin_retry_") -> Path:
+    base = Path(tempfile.mkdtemp(prefix=prefix)) / "proj"
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "package.blood").write_text('Package {\n    name: "probe"\n}\n', encoding="utf-8")
+    return base
+
+
+def _fake_test_pass() -> dict:
+    return {
+        "ok": True, "exit_code": 0, "timeout": False, "stderr": "",
+        "stdout": ("query-v2 test scope=local\nhello.greets (depth 0, Direct) native\n  pass cases=1\n"
+                   "listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n"),
+    }
+
+
+def _fake_test_fail(name: str = "hello.flaky") -> dict:
+    return {
+        "ok": True, "exit_code": 1, "timeout": False, "stderr": "",
+        "stdout": (f"query-v2 test scope=local\n{name} (depth 0, Direct) native\n"
+                   f"  fail cases=1: blood failure: assert failed in {name} (probe.blood:3)\n1 != 2\n\n"
+                   f"  rerun: blood test '{name}' --engine native\n"
+                   "listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0\n"),
+    }
+
+
 # ------------------------------------------------------------------ tests
 
 
@@ -117,7 +142,7 @@ def test_manifest_matches_declarations():
 
 def test_manifest_version_and_floor():
     text = (_PKG_DIR / "plugin.yaml").read_text(encoding="utf-8")
-    assert "version: 0.7.0" in text
+    assert "version: 0.8.0" in text
     assert 'requires_hermes: ">=1.1.0"' in text
     assert "name: bloodmes" in text
 
@@ -248,6 +273,18 @@ def test_integration_project():
             )
             r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"]})
             assert r["ok"] is False and r["summary"]["failed"] == 1, r
+            assert r["attempts"] == 1 and r["failing_test"].endswith("always fails"), r
+            assert "1 != 2" in r["last_error"] or "assert failed" in r["last_error"], r
+            r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"], "max_attempts": 2})
+            assert r["attempts"] == 2 and r.get("stop") is True and r["error"] == "retry_limit_reached", r
+            # Fix the test: the blocked call below must NOT run it (it still reports the old failure).
+            (proj / "probe_tests.blood").write_text(
+                'test "always fails" {\n    let n: u64 = 1\n    assert n == 1\n}\n', encoding="utf-8"
+            )
+            r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"], "max_attempts": 2})
+            assert r["ok"] is False and r.get("blocked") is True and r["attempts"] == 2, r
+            r = _call(host, "blood_test", {"project": str(proj), "targets": ["probe_tests.blood"], "max_attempts": 2, "reset_attempts": True})
+            assert r["ok"] is True and r["attempts"] == 0, r
             (proj / "probe_tests.blood").unlink()
 
             # Dependencies: a dry-run add resolves offline and edits nothing; why on a dep that is
@@ -637,6 +674,172 @@ def test_slash_command():
     finally:
         os.chdir(prev)
         shutil.rmtree(base, ignore_errors=True)
+
+
+def test_retry_limit_reached():
+    """Three consecutive failures block further runs; the message names the test, error and count."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    proj = _pkg_dir()
+    calls: list[list[str]] = []
+    real = blood.run_blood
+    fake = _fake_test_fail()
+    blood.run_blood = lambda b, a, c, t: (calls.append(list(a)), dict(fake))[1]
+    try:
+        with _host() as host:
+            r1 = _call(host, "blood_test", {"project": str(proj)})
+            assert r1["ok"] is False and r1["attempts"] == 1 and r1["attempts_left"] == 2, r1
+            assert r1.get("stop") is None and "stop" not in r1, r1
+            assert r1["failing_test"] == "hello.flaky" and "assert failed" in r1["last_error"], r1
+            r2 = _call(host, "blood_test", {"project": str(proj)})
+            assert r2["attempts"] == 2 and r2.get("stop") is None, r2
+            r3 = _call(host, "blood_test", {"project": str(proj)})
+            assert r3["ok"] is False and r3["attempts"] == 3 and r3["attempts_left"] == 0, r3
+            assert r3.get("stop") is True and r3["error"] == "retry_limit_reached", r3
+            assert "STOP" in r3["message"] and "hello.flaky" in r3["message"] and "1 != 2" in r3["message"], r3
+            runs_before = len(calls)
+            r4 = _call(host, "blood_test", {"project": str(proj)})
+            assert r4["ok"] is False and r4.get("blocked") is True, r4
+            assert r4["error"] == "retry_limit_reached", r4
+            assert len(calls) == runs_before, "blood test must not run again once the limit is reached"
+            for key in ("message", "failing_test", "last_error", "attempts", "max_attempts"):
+                assert r4.get(key) not in (None, ""), (key, r4)
+            assert r4["attempts"] == 3 and r4["max_attempts"] == 3, r4
+            assert "hello.flaky" in r4["message"] and "1 != 2" in r4["message"] and "3/3" in r4["message"], r4["message"]
+            assert "reset_attempts" in r4["message"] and "stop" in r4["message"].lower(), r4["message"]
+
+            # A different selection keeps its own counter.
+            r_other = _call(host, "blood_test", {"project": str(proj), "filter": "other"})
+            assert r_other["attempts"] == 1 and r_other.get("blocked") is None, r_other
+
+            # max_attempts is honoured when passed (1 stops on the first failure).
+            r_one = _call(host, "blood_test", {"project": str(proj), "targets": ["probe.blood"], "max_attempts": 1})
+            assert r_one["attempts"] == 1 and r_one.get("stop") is True and r_one["max_attempts"] == 1, r_one
+            r_block = _call(host, "blood_test", {"project": str(proj), "targets": ["probe.blood"], "max_attempts": 1})
+            assert r_block.get("blocked") is True, r_block
+    finally:
+        blood.run_blood = real
+        shutil.rmtree(proj.parent, ignore_errors=True)
+
+
+def test_retry_resets_after_pass():
+    """A passing run clears the consecutive-failure count for that selection."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    proj = _pkg_dir()
+    real = blood.run_blood
+    state = {"pass": False}
+    blood.run_blood = lambda b, a, c, t: _fake_test_pass() if state["pass"] else _fake_test_fail()
+    try:
+        with _host() as host:
+            assert _call(host, "blood_test", {"project": str(proj)})["attempts"] == 1
+            assert _call(host, "blood_test", {"project": str(proj)})["attempts"] == 2
+            state["pass"] = True
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["ok"] is True and r["attempts"] == 0, r
+            state["pass"] = False
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["ok"] is False and r["attempts"] == 1 and r.get("stop") is None, r
+            assert r["attempts_left"] == 2, r
+    finally:
+        blood.run_blood = real
+        shutil.rmtree(proj.parent, ignore_errors=True)
+
+
+def test_retry_manual_reset():
+    """reset_attempts=true and /blood reset both clear the counter and allow another run."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    proj = _pkg_dir()
+    calls: list[list[str]] = []
+    real = blood.run_blood
+    fake = _fake_test_fail()
+    blood.run_blood = lambda b, a, c, t: (calls.append(list(a)), dict(fake))[1]
+    prev = os.getcwd()
+    try:
+        with _host() as host:
+            for _ in range(3):
+                _call(host, "blood_test", {"project": str(proj)})
+            assert _call(host, "blood_test", {"project": str(proj)}).get("blocked") is True
+
+            # 1) tool parameter
+            runs_before = len(calls)
+            r = _call(host, "blood_test", {"project": str(proj), "reset_attempts": True})
+            assert len(calls) == runs_before + 1, "reset_attempts should allow the run again"
+            assert r["ok"] is False and r["attempts"] == 1 and r.get("blocked") is None, r
+
+            # reach the limit again, then 2) slash command reset
+            for _ in range(2):
+                _call(host, "blood_test", {"project": str(proj)})
+            assert _call(host, "blood_test", {"project": str(proj)}).get("blocked") is True
+            os.chdir(proj)
+            reply = host.run_command("blood", "reset")
+            assert isinstance(reply, str) and "cleared 1 retry counter" in reply, reply
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["ok"] is False and r["attempts"] == 1 and r.get("blocked") is None, r
+
+            # /blood reset all clears everything
+            reply = host.run_command("blood", "reset all")
+            assert "cleared 1 retry counter(s) for all projects" in reply, reply
+            # the counter is gone: a failing run starts again at attempt 1
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["attempts"] == 1 and r.get("blocked") is None, r
+    finally:
+        os.chdir(prev)
+        blood.run_blood = real
+        shutil.rmtree(proj.parent, ignore_errors=True)
+
+
+def test_retry_setup_errors_not_counted():
+    """Timeouts, missing compiler/offline-mirror errors and a missing blood binary never count."""
+    if blood.find_blood() is None:
+        print("  (skip) no local blood install")
+        return
+    proj = _pkg_dir()
+    real_run = blood.run_blood
+    real_find = blood.find_blood
+    scripted: list[str] = []
+
+    def runner(binary, args, cwd, timeout):
+        mode = scripted.pop(0) if scripted else "fail"
+        if mode == "notok":
+            return {"ok": False, "error": "timeout", "message": "blood test did not finish within 1s",
+                    "exit_code": None, "stdout": "", "stderr": "", "timeout": True}
+        if mode == "nosummary":
+            return {"ok": True, "exit_code": 1, "timeout": False, "stdout": "",
+                    "stderr": "could not start clang.exe: clang missing\nGit mirror unavailable offline\n"}
+        return dict(_fake_test_fail())
+
+    blood.run_blood = runner
+    try:
+        with _host() as host:
+            scripted[:] = ["notok"] * 4
+            for _ in range(4):
+                r = _call(host, "blood_test", {"project": str(proj)})
+                assert r["ok"] is False and r["error"] == "timeout" and "attempts" not in r, r
+
+            scripted[:] = ["nosummary"] * 4
+            for _ in range(4):
+                r = _call(host, "blood_test", {"project": str(proj)})
+                assert r["ok"] is False and "attempts" not in r and r.get("blocked") is None, r
+
+            blood.find_blood = lambda configured="": None
+            for _ in range(4):
+                r = _call(host, "blood_test", {"project": str(proj)})
+                assert r["ok"] is False and r["error"] == "blood_not_found" and "attempts" not in r, r
+            blood.find_blood = real_find
+
+            # None of the setup errors above counted: the first real failure is attempt 1.
+            scripted[:] = ["fail"]
+            r = _call(host, "blood_test", {"project": str(proj)})
+            assert r["ok"] is False and r["attempts"] == 1 and r["attempts_left"] == 2, r
+    finally:
+        blood.find_blood = real_find
+        blood.run_blood = real_run
+        shutil.rmtree(proj.parent, ignore_errors=True)
 
 
 def _main() -> int:
